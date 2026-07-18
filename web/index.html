@@ -3,125 +3,152 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>星云 Agent 框架</title>
+    <title>奶包</title>
     <link rel="stylesheet" href="/web/style.css">
 </head>
 <body>
     <!-- 登录页 -->
     <div id="login-page" class="page active">
         <div class="login-card">
-            <h1>🌟 星云 Agent 框架</h1>
-            <p class="subtitle">星云训练营 - Agent 基础框架演示</p>
+            <h1>奶包</h1>
+            <p class="subtitle">Agent 基础框架</p>
             <div class="form-group">
-                <label>用户名</label>
-                <input type="text" id="username" placeholder="admin 或 visitor" value="admin">
+                <input type="text" id="username" placeholder="用户名" value="admin">
             </div>
             <div class="form-group">
-                <label>密码</label>
-                <input type="password" id="password" placeholder="输入密码" value="admin123">
+                <input type="password" id="password" placeholder="密码" value="admin123">
             </div>
-            <button onclick="login()" class="btn-primary">登 录</button>
-            <div class="hint">
-                <p>演示账号：</p>
-                <p>admin / admin123 （管理员，可调用所有工具）</p>
-                <p>visitor / visitor123 （访客，仅部分工具）</p>
+            <button onclick="login()" class="btn-login">登 录</button>
+            <div class="login-hint">
+                <p>admin / admin123（管理员，全部工具）</p>
+                <p>visitor / visitor123（访客，仅部分工具）</p>
             </div>
         </div>
     </div>
 
     <!-- 主页 -->
     <div id="main-page" class="page">
-        <nav class="navbar">
-            <div class="nav-brand">🌟 星云 Agent</div>
-            <div class="nav-tabs">
-                <button class="tab active" data-tab="chat" onclick="switchTab('chat')">💬 对话</button>
-                <button class="tab" data-tab="approval" onclick="switchTab('approval')">🔔 审批</button>
-                <button class="tab" data-tab="memory" onclick="switchTab('memory')">🧠 记忆</button>
-                <button class="tab" data-tab="admin" onclick="switchTab('admin')">⚙️ 管理</button>
+        <aside id="sidebar">
+            <div class="sidebar-header">
+                <img src="/web/avatar.jpg" class="brand-avatar" alt="">
+                <span class="sidebar-brand">奶包</span>
             </div>
-            <div class="nav-user">
-                <span id="current-user">admin</span>
-                <button onclick="logout()" class="btn-sm">登出</button>
+            <div class="sidebar-actions">
+                <button class="btn-new-chat" onclick="newThread()">新对话</button>
             </div>
-        </nav>
-
-        <!-- 聊天面板 -->
-        <div id="chat-panel" class="panel active">
-            <div class="chat-container">
-                <div id="chat-messages" class="chat-messages"></div>
-                <div class="chat-input">
-                    <input type="text" id="chat-input" placeholder="输入消息..." onkeydown="if(event.key==='Enter')sendMessage()">
-                    <button onclick="sendMessage()" class="btn-primary">发送</button>
+            <div class="sidebar-search">
+                <input type="text" placeholder="搜索..." id="search-input">
+            </div>
+            <div class="sidebar-section">
+                <div class="sidebar-section-title">快捷功能</div>
+                <div class="sidebar-menu">
+                    <div class="menu-item active" data-tab="chat" onclick="switchTab('chat')">对话</div>
+                    <div class="menu-item" data-tab="approval" onclick="switchTab('approval')">审批</div>
+                    <div class="menu-item" data-tab="memory" onclick="switchTab('memory')">记忆</div>
+                    <div class="menu-item" data-tab="admin" onclick="switchTab('admin')">管理</div>
                 </div>
             </div>
-            <div class="chat-sidebar">
-                <h3>当前角色</h3>
-                <div id="role-info" class="role-card">
-                    <div class="role-name">admin</div>
-                    <div class="role-perm">全部工具可用</div>
-                </div>
-                <h3>可用工具</h3>
-                <ul id="tool-list" class="tool-list"></ul>
-                <h3>会话ID</h3>
-                <p id="thread-id" class="thread-id">-</p>
-                <button onclick="newThread()" class="btn-sm">新建会话</button>
+            <div class="sidebar-section flex-1">
+                <div class="sidebar-section-title">历史对话</div>
+                <div id="history-list" class="history-list"></div>
             </div>
-        </div>
-
-        <!-- 审批面板 -->
-        <div id="approval-panel" class="panel">
-            <h2>🔔 人机协同审批</h2>
-            <p class="panel-desc">当 Agent 尝试执行危险操作时会暂停，需要人工审批后才能继续。</p>
-            <div id="pending-list" class="approval-list">
-                <p class="empty-msg">暂无待审批项</p>
-            </div>
-            <button onclick="loadPending()" class="btn-primary">刷新列表</button>
-        </div>
-
-        <!-- 记忆面板 -->
-        <div id="memory-panel" class="panel">
-            <h2>🧠 记忆管理</h2>
-            <p class="panel-desc">跨会话的长期记忆。会话 A 中存储的偏好，会话 B 中可以读取。</p>
-            <div class="memory-section">
-                <h3>当前用户记忆</h3>
-                <div id="memory-list" class="memory-list">
-                    <p class="empty-msg">暂无记忆</p>
+            <div class="sidebar-footer">
+                <div class="user-badge">
+                    <span class="user-avatar" id="sidebar-avatar">A</span>
+                    <span id="sidebar-username">admin</span>
+                    <span class="user-role-tag" id="sidebar-role">admin</span>
                 </div>
+                <button class="btn-icon" onclick="logout()" title="登出">🚪</button>
+            </div>
+        </aside>
+
+        <main id="main-area">
+            <header id="topbar">
+                <button class="btn-collapse" onclick="toggleSidebar()" title="收起侧边栏">☰</button>
+                <span id="topbar-title">新对话</span>
+                <span class="topbar-hint">AI 生成内容可能有误，请注意核实</span>
+            </header>
+
+            <div id="chat-panel" class="panel active">
+                <div id="chat-messages" class="chat-messages">
+                    <div class="welcome-msg">
+                        <div class="welcome-text">有什么我能帮你的吗？</div>
+                    </div>
+                </div>
+                <div class="chat-input-area">
+                    <div class="quick-actions">
+                        <button onclick="quickSend('今天北京天气怎么样？')">🌤 查天气</button>
+                        <button onclick="quickSend('计算 25*4+18')">🧮 算一算</button>
+                        <button onclick="quickSend('在文本中搜索关键词 Go')">🔍 搜索</button>
+                        <button onclick="quickSend('删除用户 test，原因：测试')">⚠️ 危险操作</button>
+                    </div>
+                    <div class="input-row">
+                        <input type="text" id="chat-input" placeholder="发消息..." onkeydown="if(event.key==='Enter'&&!event.shiftKey)sendMessage()">
+                        <button class="btn-send" onclick="sendMessage()">➤</button>
+                    </div>
+                </div>
+            </div>
+
+            <div id="approval-panel" class="panel">
+                <div class="panel-header"><h2>人机协同审批</h2><button onclick="loadPending()" class="btn-refresh">刷新</button></div>
+                <p class="panel-desc">危险工具调用前会中断，需审批后才能继续执行。</p>
+                <div id="pending-list" class="approval-list"><div class="empty-state">暂无待审批项</div></div>
+            </div>
+
+            <div id="memory-panel" class="panel">
+                <div class="panel-header"><h2>记忆管理</h2></div>
+                <p class="panel-desc">跨会话长期记忆。会话 A 保存的偏好，会话 B 自动读取。</p>
+                <div class="memory-grid" id="memory-list"><div class="empty-state">暂无记忆</div></div>
                 <div class="memory-form">
-                    <input type="text" id="mem-key" placeholder="键 (如: preferred_language)">
-                    <input type="text" id="mem-value" placeholder="值 (如: Python)">
-                    <button onclick="saveMemory()" class="btn-primary">保存</button>
+                    <input type="text" id="mem-key" placeholder="键（如 preferred_language）">
+                    <input type="text" id="mem-value" placeholder="值（如 Python）">
+                    <button onclick="saveMemory()" class="btn-primary-sm">保存</button>
+                </div>
+                <div class="memory-demo">
+                    <h3>演示步骤</h3>
+                    <ol>
+                        <li>保存偏好（如 preferred_language = Python）</li>
+                        <li>侧边栏点"新对话"新建会话</li>
+                        <li>新会话中问"帮我写个脚本"，Agent 自动读取偏好</li>
+                    </ol>
                 </div>
             </div>
-            <div class="memory-demo">
-                <h3>演示：跨会话记忆</h3>
-                <ol>
-                    <li>在下方输入偏好并保存（如：preferred_language = Python）</li>
-                    <li>点击"新建会话"创建新的聊天会话</li>
-                    <li>在新会话中问"帮我写个脚本"，Agent 会自动读取偏好使用 Python</li>
-                </ol>
-            </div>
-        </div>
 
-        <!-- 管理面板 -->
-        <div id="admin-panel" class="panel">
-            <h2>⚙️ 用户与权限管理</h2>
-            <p class="panel-desc">管理员可管理用户和角色权限。演示 admin vs visitor 的权限差异。</p>
-            <div id="user-list" class="user-list"></div>
-            <div class="perm-demo">
-                <h3>权限差异演示</h3>
-                <table class="perm-table">
-                    <thead>
-                        <tr><th>工具</th><th>admin</th><th>visitor</th></tr>
-                    </thead>
-                    <tbody>
-                        <tr><td>get_weather</td><td class="yes">✅</td><td class="yes">✅</td></tr>
-                        <tr><td>calculator</td><td class="yes">✅</td><td class="yes">✅</td></tr>
-                        <tr><td>grep_file</td><td class="yes">✅</td><td class="yes">✅</td></tr>
-                        <tr><td>delete_user</td><td class="yes">✅</td><td class="no">❌</td></tr>
-                    </tbody>
-                </table>
-                <p class="hint">尝试用不同角色登录后询问"删除用户test"，观察权限差异</p>
+            <div id="admin-panel" class="panel">
+                <div class="panel-header"><h2>用户与权限管理</h2></div>
+                <p class="panel-desc">管理员可管理用户角色。演示 admin vs visitor 权限差异。</p>
+                <div id="user-list" class="user-list"></div>
+                <div class="perm-table-wrap">
+                    <h3>权限差异</h3>
+                    <table class="perm-table">
+                        <thead><tr><th>工具</th><th>admin</th><th>visitor</th></tr></thead>
+                        <tbody>
+                            <tr><td>get_weather</td><td class="yes">✅</td><td class="yes">✅</td></tr>
+                            <tr><td>calculator</td><td class="yes">✅</td><td class="yes">✅</td></tr>
+                            <tr><td>grep_file</td><td class="yes">✅</td><td class="yes">✅</td></tr>
+                            <tr><td>delete_user</td><td class="yes">✅</td><td class="no">❌</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </main>
+    </div>
+
+    <!-- 右键菜单 -->
+    <div id="context-menu" class="context-menu hidden">
+        <div class="ctx-item" onclick="pinThread()">置顶</div>
+        <div class="ctx-item" onclick="renameThread()">重命名</div>
+        <div class="ctx-item ctx-danger" onclick="deleteThread()">删除</div>
+    </div>
+
+    <!-- 重命名弹窗 -->
+    <div id="rename-modal" class="modal hidden">
+        <div class="modal-content">
+            <h3>重命名对话</h3>
+            <input type="text" id="rename-input" placeholder="输入新名称">
+            <div class="modal-actions">
+                <button onclick="cancelRename()" class="btn-cancel">取消</button>
+                <button onclick="confirmRename()" class="btn-confirm">确定</button>
             </div>
         </div>
     </div>

@@ -1,4 +1,4 @@
-# 星云训练营 Agent 基础框架
+# 奶包 Agent 基础框架
 
 基于 **Go + Eino (CloudWeGo)** 的 Agent 基础框架，涵盖五大核心模块：认证权限 / 人机协同 / 多Agent工具 / 上下文管理 / 记忆管理。
 

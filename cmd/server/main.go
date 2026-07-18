@@ -89,7 +89,9 @@ func main() {
 	})
 
 	// 设置 Gin 路由
-	r := gin.Default()
+	gin.SetMode(gin.ReleaseMode)
+	r := gin.New()
+	r.Use(gin.Recovery())
 	r.Use(cors.New(cors.Config{
 		AllowOrigins:     []string{"*"},
 		AllowMethods:     []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
@@ -108,6 +110,7 @@ func main() {
 	handler.SetupRouter(r, sessionStore, userStore, chatHandler, hitlHandler, memoryHandler)
 
 	addr := fmt.Sprintf(":%s", cfg.ServerPort)
+	r.SetTrustedProxies(nil)
 	log.Printf("服务启动在 http://localhost%s", addr)
 	if err := r.Run(addr); err != nil {
 		log.Fatalf("服务启动失败: %v", err)

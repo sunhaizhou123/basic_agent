@@ -1,7 +1,7 @@
 # CLAUDE.md
 
 ## 项目身份
-星云训练营 Agent 基础框架，Go + Eino 框架，五大模块：认证权限 / 人机协同 / 多Agent工具 / 上下文管理 / 记忆管理。详细设计见 `docs/design.md`。
+奶包 Agent 基础框架，Go + Eino 框架，五大模块：认证权限 / 人机协同 / 多Agent工具 / 上下文管理 / 记忆管理。详细设计见 `docs/design.md`。
 
 ---
 
