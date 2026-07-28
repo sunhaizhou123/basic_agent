@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>奶包</title>
-    <link rel="stylesheet" href="/web/style.css">
+    <link rel="stylesheet" href="/web/style.css?v=15">
 </head>
 <body>
     <!-- 登录页 -->
@@ -13,12 +13,13 @@
             <h1>奶包</h1>
             <p class="subtitle">Agent 基础框架</p>
             <div class="form-group">
-                <input type="text" id="username" placeholder="用户名" value="admin">
+                <input type="text" id="username" placeholder="用户名（英文/数字）" onkeydown="if(event.key==='Enter')login()">
             </div>
             <div class="form-group">
-                <input type="password" id="password" placeholder="密码" value="admin123">
+                <input type="password" id="password" placeholder="密码（英文/数字）" onkeydown="if(event.key==='Enter')login()">
             </div>
             <button onclick="login()" class="btn-login">登 录</button>
+            <button onclick="register()" class="btn-register">注 册</button>
             <div class="login-hint">
                 <p>admin / admin123（管理员，全部工具）</p>
                 <p>visitor / visitor123（访客，仅部分工具）</p>
@@ -34,16 +35,28 @@
                 <span class="sidebar-brand">奶包</span>
             </div>
             <div class="sidebar-actions">
-                <button class="btn-new-chat" onclick="newThread()">新对话</button>
+                <button class="btn-new-chat" onclick="newThread()">
+                    <svg class="icon-new-chat" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                        <rect x="3" y="3" width="18" height="18" rx="4"/>
+                        <path d="M14.07 4.93a1.5 1.5 0 0 1 2.12 0l2.88 2.88a1.5 1.5 0 0 1 0 2.12L10.5 18.5H6.5v-4z"/>
+                        <line x1="12.5" y1="6.5" x2="17.5" y2="11.5"/>
+                    </svg>
+                    新对话
+                </button>
             </div>
             <div class="sidebar-search">
-                <input type="text" placeholder="搜索..." id="search-input">
+                <svg class="icon-search" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="11" cy="11" r="7"/>
+                    <line x1="16.5" y1="16.5" x2="21" y2="21"/>
+                </svg>
+                <input type="text" placeholder="搜索对话..." id="search-input">
             </div>
             <div class="sidebar-section">
                 <div class="sidebar-section-title">快捷功能</div>
                 <div class="sidebar-menu">
                     <div class="menu-item active" data-tab="chat" onclick="switchTab('chat')">对话</div>
-                    <div class="menu-item" data-tab="approval" onclick="switchTab('approval')">审批</div>
+                    <div class="menu-item" data-tab="skills" onclick="switchTab('skills')">技能</div>
+                    <div class="menu-item" data-tab="tasks" onclick="switchTab('tasks')">任务</div>
                     <div class="menu-item" data-tab="memory" onclick="switchTab('memory')">记忆</div>
                     <div class="menu-item" data-tab="admin" onclick="switchTab('admin')">管理</div>
                 </div>
@@ -70,64 +83,100 @@
             </header>
 
             <div id="chat-panel" class="panel active">
-                <div id="chat-messages" class="chat-messages">
-                    <div class="welcome-msg">
-                        <div class="welcome-text">有什么我能帮你的吗？</div>
-                    </div>
-                </div>
+                <div id="chat-messages" class="chat-messages"></div>
                 <div class="chat-input-area">
                     <div class="quick-actions">
-                        <button onclick="quickSend('今天北京天气怎么样？')">🌤 查天气</button>
-                        <button onclick="quickSend('计算 25*4+18')">🧮 算一算</button>
-                        <button onclick="quickSend('在文本中搜索关键词 Go')">🔍 搜索</button>
-                        <button onclick="quickSend('删除用户 test，原因：测试')">⚠️ 危险操作</button>
+                        <button onclick="quickSend('今天是几号？')">📅 询问日期</button>
+                        <button onclick="quickSend('访问 https://xiaolinnote.com/agent/rag/graphrag-lightrag.html 这个网站并总结内容')">🌐 访问网站</button>
+                        <button onclick="quickSend('在D盘根目录下创建一个用Go语言写的hello world项目')">🚀 创建项目</button>
+                        <button onclick="quickSend('我是谁？查看你的记忆中关于我的信息')">🧠 询问记忆</button>
+                        <button onclick="quickSend('删除用户 visitor1 的所有对话')">⚠️ 审批操作</button>
                     </div>
-                    <div class="input-row">
-                        <input type="text" id="chat-input" placeholder="发消息..." onkeydown="if(event.key==='Enter'&&!event.shiftKey)sendMessage()">
-                        <button class="btn-send" onclick="sendMessage()">➤</button>
+                    <div class="mode-bar" id="mode-bar">
+                        <button class="mode-btn" data-mode="plan" onclick="setMode('plan')" title="只做计划，不修改代码">plan mode</button>
+                        <button class="mode-btn" data-mode="accept_edits" onclick="setMode('accept_edits')" title="每步修改都需审批">accept edits</button>
+                        <button class="mode-btn" data-mode="auto" onclick="setMode('auto')" title="所有操作直接执行">auto mode</button>
                     </div>
+                    <div class="input-row" id="input-row">
+                        <input type="file" id="image-input" accept="image/png,image/jpeg,image/gif,image/webp,.pdf,.docx" multiple hidden onchange="handleImageSelect(event)">
+                        <button class="btn-attach" id="btn-attach" onclick="document.getElementById('image-input').click()" title="上传图片">📎</button>
+                        <input type="text" id="chat-input" placeholder="发消息... (输入 / 调用技能, Shift+Tab 切换模式)" onkeydown="handleChatInputKey(event)">
+                        <button class="btn-send" id="btn-send" onclick="sendMessage()">➤</button>
+                        <button class="btn-stop hidden" id="btn-stop" onclick="stopStreaming()" title="停止生成">
+                            <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+                        </button>
+                    </div>
+                    <div id="image-preview" class="image-preview-area"></div>
+                    <div class="context-bar">
+                        <div class="context-bar-fill" id="context-bar-fill"></div>
+                    </div>
+                    <div class="context-info" id="context-info">上下文: 0 / 200K</div>
                 </div>
             </div>
 
-            <div id="approval-panel" class="panel">
-                <div class="panel-header"><h2>人机协同审批</h2><button onclick="loadPending()" class="btn-refresh">刷新</button></div>
-                <p class="panel-desc">危险工具调用前会中断，需审批后才能继续执行。</p>
-                <div id="pending-list" class="approval-list"><div class="empty-state">暂无待审批项</div></div>
+            <div id="skills-panel" class="panel">
+                <div class="panel-header"><h2>技能列表</h2><button onclick="loadSkills()" class="btn-refresh">刷新</button></div>
+                <p class="panel-desc">所有可用技能，点击技能卡片可在对话中调用。也可在聊天框输入 <code>/技能名</code> 直接调用。</p>
+                <div class="skills-grid" id="skills-list"><div class="empty-state">加载中...</div></div>
+            </div>
+
+            <div id="tasks-panel" class="panel">
+                <div class="panel-header"><h2>任务管理</h2><button onclick="loadTasks()" class="btn-refresh">刷新</button></div>
+                <p class="panel-desc">创建和跟踪任务进度。支持 pending / in_progress / completed 状态流转。</p>
+                <div class="task-form">
+                    <input type="text" id="task-subject" placeholder="任务标题">
+                    <input type="text" id="task-desc" placeholder="任务描述（可选）">
+                    <button onclick="createTask()" class="btn-primary-sm">创建</button>
+                </div>
+                <div class="task-list" id="task-list"><div class="empty-state">暂无任务</div></div>
             </div>
 
             <div id="memory-panel" class="panel">
-                <div class="panel-header"><h2>记忆管理</h2></div>
-                <p class="panel-desc">跨会话长期记忆。会话 A 保存的偏好，会话 B 自动读取。</p>
-                <div class="memory-grid" id="memory-list"><div class="empty-state">暂无记忆</div></div>
-                <div class="memory-form">
-                    <input type="text" id="mem-key" placeholder="键（如 preferred_language）">
-                    <input type="text" id="mem-value" placeholder="值（如 Python）">
-                    <button onclick="saveMemory()" class="btn-primary-sm">保存</button>
+                <div class="panel-header"><h2>偏好与记忆</h2></div>
+                <p class="panel-desc">偏好自动注入所有对话。支持自然语言输入，AI 自动识别并记录。</p>
+
+                <!-- 偏好区域 -->
+                <div class="pref-section">
+                    <h3>我的偏好</h3>
+                    <div class="pref-input-row">
+                        <input type="text" id="pref-text" placeholder="用自然语言描述偏好，如：我喜欢用Python，回答简洁点">
+                        <button onclick="parseAndSavePreference()" class="btn-primary-sm">智能记录</button>
+                    </div>
+                    <div class="pref-list" id="pref-list">
+                        <div class="empty-state">暂无偏好记录</div>
+                    </div>
                 </div>
+
+                <!-- 其他记忆 -->
+                <div class="other-mem-section" id="other-mem-section" style="display:none">
+                    <h3>其他记忆</h3>
+                    <div class="memory-grid" id="memory-list-other"></div>
+                    <div class="memory-form">
+                        <input type="text" id="mem-key" placeholder="键">
+                        <input type="text" id="mem-value" placeholder="值">
+                        <button onclick="saveMemory()" class="btn-primary-sm">保存</button>
+                    </div>
+                </div>
+
                 <div class="memory-demo">
                     <h3>演示步骤</h3>
                     <ol>
-                        <li>保存偏好（如 preferred_language = Python）</li>
-                        <li>侧边栏点"新对话"新建会话</li>
-                        <li>新会话中问"帮我写个脚本"，Agent 自动读取偏好</li>
+                        <li>在上方输入"我喜欢用Python开发" → AI 自动识别偏好</li>
+                        <li>或在对话中说"请记住我喜欢Python" → Agent 自动记录</li>
+                        <li>侧边栏点"新对话" → Agent 自动读取偏好调整回答</li>
                     </ol>
                 </div>
             </div>
 
             <div id="admin-panel" class="panel">
                 <div class="panel-header"><h2>用户与权限管理</h2></div>
-                <p class="panel-desc">管理员可管理用户角色。演示 admin vs visitor 权限差异。</p>
+                <p class="panel-desc">管理员可管理用户角色。权限数据由后端 ACL 与工具风险策略实时提供。</p>
                 <div id="user-list" class="user-list"></div>
                 <div class="perm-table-wrap">
                     <h3>权限差异</h3>
                     <table class="perm-table">
-                        <thead><tr><th>工具</th><th>admin</th><th>visitor</th></tr></thead>
-                        <tbody>
-                            <tr><td>get_weather</td><td class="yes">✅</td><td class="yes">✅</td></tr>
-                            <tr><td>calculator</td><td class="yes">✅</td><td class="yes">✅</td></tr>
-                            <tr><td>grep_file</td><td class="yes">✅</td><td class="yes">✅</td></tr>
-                            <tr><td>delete_user</td><td class="yes">✅</td><td class="no">❌</td></tr>
-                        </tbody>
+                        <thead><tr><th>工具</th><th>admin</th><th>visitor</th><th>HITL</th><th>类型</th></tr></thead>
+                        <tbody id="perm-table-body"></tbody>
                     </table>
                 </div>
             </div>
@@ -153,6 +202,6 @@
         </div>
     </div>
 
-    <script src="/web/app.js"></script>
+    <script src="/web/app.js?v=14"></script>
 </body>
 </html>

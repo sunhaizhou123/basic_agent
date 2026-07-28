@@ -1,6 +1,9 @@
 # 环境配置（含 API Key）
 .env
 
+# SQLite 数据库
+data/
+
 # Go 编译产物
 /bin/
 /tmp/

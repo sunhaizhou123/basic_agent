@@ -1,34 +1,71 @@
 package handler
 
 import (
+	"context"
+	"errors"
 	"net/http"
+	"time"
 
+	"basic_agent/internal/agent"
 	"basic_agent/internal/auth"
 	"basic_agent/internal/hitl"
+	"basic_agent/internal/logger"
+	"basic_agent/internal/mcp"
 
 	"github.com/cloudwego/eino/adk"
+	"github.com/cloudwego/eino/schema"
 	"github.com/gin-gonic/gin"
 )
 
+// ResumeSaver 审批完成后保存回复到 checkpoint 的回调
+type ResumeSaver interface {
+	SaveResumeResult(threadID string, content string, intermediates []*schema.Message)
+}
+
+// OwnerScopedResumeSaver is the preferred persistence contract. Implementations
+// must verify ownerID when loading and saving a conversation checkpoint.
+type OwnerScopedResumeSaver interface {
+	SaveResumeResultForOwner(
+		ctx context.Context,
+		ownerID string,
+		threadID string,
+		content string,
+		intermediates []*schema.Message,
+	) error
+}
+
 // HITLHandler 人机协同相关 API
 type HITLHandler struct {
-	approvalStore *hitl.ApprovalStore
+	approvalStore hitl.ApprovalStore
 	runner        *adk.Runner
 	einoStore     adk.CheckPointStore
+	mcpClient     mcp.Client
+	resumeSaver   ResumeSaver
+	subAgentModes map[string]agent.ApprovalMode // 子 Agent 名称→审批模式
 }
 
 // NewHITLHandler 创建人机协同处理器
-func NewHITLHandler(approvalStore *hitl.ApprovalStore, runner *adk.Runner, einoStore adk.CheckPointStore) *HITLHandler {
+func NewHITLHandler(approvalStore hitl.ApprovalStore, runner *adk.Runner, einoStore adk.CheckPointStore, mcpClient mcp.Client, resumeSaver ResumeSaver, subAgentModes map[string]agent.ApprovalMode) *HITLHandler {
 	return &HITLHandler{
 		approvalStore: approvalStore,
 		runner:        runner,
 		einoStore:     einoStore,
+		mcpClient:     mcpClient,
+		resumeSaver:   resumeSaver,
+		subAgentModes: subAgentModes,
 	}
 }
 
-// Pending 待审批列表
+// Pending 待审批列表（仅返回当前用户的待审批记录）
 func (h *HITLHandler) Pending(c *gin.Context) {
-	list := h.approvalStore.ListPending(c.Request.Context())
+	ac := c.MustGet("auth_context").(*auth.AuthContext)
+	// 隔离：只返回当前用户的待审批记录（admin 可查看全部）
+	var list []*hitl.InterruptPayload
+	if ac.Role == "admin" {
+		list = h.approvalStore.ListPending(c.Request.Context())
+	} else {
+		list = h.approvalStore.ListPendingByUser(c.Request.Context(), ac.UserID)
+	}
 	if list == nil {
 		list = []*hitl.InterruptPayload{}
 	}
@@ -39,90 +76,266 @@ type approveRequest struct {
 	Reason string `json:"reason"`
 }
 
-// Approve 批准——更新状态并通过 Runner.Resume 恢复 Agent 执行
+// Approve 批准——更新状态并通过 Runner.ResumeWithParams 恢复 Agent 执行
+// 恢复后的输出通过 SSE 流式推送给前端
+// 隔离：只有审批发起者（或 admin）才能批准
 func (h *HITLHandler) Approve(c *gin.Context) {
-	runID := c.Param("runId")
-	payload, err := h.approvalStore.LoadPayloadIndexed(c.Request.Context(), runID)
+	approvalID := c.Param("runId")
+	payload, err := h.approvalStore.LoadPayloadIndexed(c.Request.Context(), approvalID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		writeApprovalError(c, err)
 		return
 	}
 	if payload == nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "审批请求不存在"})
-		return
-	}
-	if payload.Status != "pending" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "该请求已处理"})
+		writeApprovalError(c, hitl.ErrApprovalNotFound)
 		return
 	}
 
-	payload.Status = "approved"
+	ac, ok := authenticatedCaller(c)
+	if !ok {
+		return
+	}
+	if !canDecide(ac, payload) {
+		c.JSON(http.StatusForbidden, gin.H{"error": "无权审批其他用户的请求"})
+		return
+	}
+
 	var req approveRequest
 	_ = c.ShouldBindJSON(&req)
-	payload.Reason = req.Reason
-
-	if err := h.approvalStore.SavePayloadIndexed(c.Request.Context(), payload); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	capability, err := h.approvalStore.Approve(c.Request.Context(), hitl.ApprovalDecision{
+		ApprovalID:      approvalID,
+		ExpectedOwnerID: payload.EffectiveOwnerID(),
+		Decider:         callerIdentity(ac),
+		Reason:          req.Reason,
+	})
+	if err != nil {
+		writeApprovalError(c, err)
 		return
 	}
 
-	// 通过 Runner.ResumeWithParams 恢复 Agent 执行
-	ac := c.MustGet("auth_context").(*auth.AuthContext)
-	ctx := auth.WithAuthContext(c.Request.Context(), ac)
-	if h.runner != nil && h.einoStore != nil {
-		_, resumeErr := h.runner.ResumeWithParams(ctx, runID, &adk.ResumeParams{
-			Targets: map[string]any{"approved": true},
-		})
-		if resumeErr != nil {
-			c.JSON(http.StatusOK, gin.H{
-				"message": "已批准，但恢复执行失败: " + resumeErr.Error(),
-				"payload": payload,
-			})
-			return
-		}
-	}
-
-	c.JSON(http.StatusOK, gin.H{"message": "已批准并恢复执行", "payload": payload})
+	h.resumeDecision(c, payload, capability, true, req.Reason)
 }
 
 type rejectRequest struct {
 	Reason string `json:"reason"`
 }
 
-// Reject 拒绝——更新状态，不恢复执行，拒绝原因将回灌给 LLM
+// Reject 拒绝——更新状态，恢复执行让 Agent 收到拒绝信息
+// 隔离：只有发起者（或 admin）才能拒绝
 func (h *HITLHandler) Reject(c *gin.Context) {
-	runID := c.Param("runId")
-	payload, err := h.approvalStore.LoadPayloadIndexed(c.Request.Context(), runID)
+	approvalID := c.Param("runId")
+	payload, err := h.approvalStore.LoadPayloadIndexed(c.Request.Context(), approvalID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		writeApprovalError(c, err)
 		return
 	}
 	if payload == nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "审批请求不存在"})
-		return
-	}
-	if payload.Status != "pending" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "该请求已处理"})
+		writeApprovalError(c, hitl.ErrApprovalNotFound)
 		return
 	}
 
-	payload.Status = "rejected"
+	ac, ok := authenticatedCaller(c)
+	if !ok {
+		return
+	}
+	if !canDecide(ac, payload) {
+		c.JSON(http.StatusForbidden, gin.H{"error": "无权拒绝其他用户的请求"})
+		return
+	}
+
 	var req rejectRequest
 	_ = c.ShouldBindJSON(&req)
-	payload.Reason = req.Reason
-
-	if err := h.approvalStore.SavePayloadIndexed(c.Request.Context(), payload); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	rejected, err := h.approvalStore.Reject(c.Request.Context(), hitl.ApprovalDecision{
+		ApprovalID:      approvalID,
+		ExpectedOwnerID: payload.EffectiveOwnerID(),
+		Decider:         callerIdentity(ac),
+		Reason:          req.Reason,
+	})
+	if err != nil {
+		writeApprovalError(c, err)
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{"message": "已拒绝", "payload": payload})
+	h.resumeDecision(c, rejected, nil, false, req.Reason)
+}
+
+func (h *HITLHandler) resumeDecision(
+	c *gin.Context,
+	payload *hitl.InterruptPayload,
+	capability *hitl.ApprovalCapability,
+	approved bool,
+	reason string,
+) {
+	c.Header("Content-Type", "text/event-stream")
+	c.Header("Cache-Control", "no-cache")
+	c.Header("Connection", "keep-alive")
+	c.Header("X-Accel-Buffering", "no")
+	c.Writer.Flush()
+
+	ctx, err := buildApprovalResumeContext(c.Request.Context(), payload, capability, approved)
+	if err != nil {
+		sseWrite(c, "error", map[string]string{"code": "invalid_original_identity"})
+		sseWrite(c, "done", map[string]string{})
+		return
+	}
+
+	if h.mcpClient != nil {
+		ctx = mcp.WithClient(ctx, h.mcpClient)
+	}
+
+	if h.runner == nil || h.einoStore == nil {
+		if !approved {
+			sseWrite(c, "tool_result", map[string]any{
+				"tool_name": payload.ToolName,
+				"error": map[string]string{
+					"code":    "approval_rejected",
+					"message": reason,
+				},
+			})
+		}
+		sseWrite(c, "done", map[string]string{})
+		return
+	}
+
+	iter, resumeErr := h.runner.ResumeWithParams(ctx, payload.RunID, &adk.ResumeParams{
+		Targets: map[string]any{
+			payload.InterruptID: hitl.ApprovalResumeData{
+				Approved: approved,
+				Reason:   reason,
+				Code:     decisionCode(approved),
+			},
+		},
+	})
+	if resumeErr != nil {
+		logger.Warnf("HITL resume failed: %s", resumeErr.Error())
+		sseWrite(c, "error", map[string]string{
+			"code":    "resume_failed",
+			"message": "resume execution failed",
+		})
+		sseWrite(c, "done", map[string]string{})
+		return
+	}
+
+	fullContent, intermediates := h.streamResumeOutput(c, ctx, payload, iter)
+
+	if (fullContent != "" || len(intermediates) > 0) && h.resumeSaver != nil {
+		if scoped, ok := h.resumeSaver.(OwnerScopedResumeSaver); ok {
+			if err := scoped.SaveResumeResultForOwner(
+				ctx,
+				payload.EffectiveOwnerID(),
+				payload.ThreadID,
+				fullContent,
+				intermediates,
+			); err != nil {
+				logger.Debugf("save owner-scoped resume result failed: %s", err)
+			}
+		} else {
+			// The legacy callback cannot prove checkpoint ownership. Skipping
+			// persistence is safer than writing with only a caller-supplied ID.
+			logger.Debugf("skip resume persistence: saver is not owner-scoped")
+		}
+	}
+
+	sseWrite(c, "done", map[string]string{})
+}
+
+func buildApprovalResumeContext(
+	base context.Context,
+	payload *hitl.InterruptPayload,
+	capability *hitl.ApprovalCapability,
+	approved bool,
+) (context.Context, error) {
+	if payload == nil {
+		return nil, errors.New("approval payload is required")
+	}
+	original := payload.OriginalCaller
+	if original.UserID == "" ||
+		original.Role == "" ||
+		original.UserID != payload.EffectiveOwnerID() {
+		return nil, errors.New("approval original identity is invalid")
+	}
+	if approved && (capability == nil ||
+		capability.ApprovalID() != payload.EffectiveApprovalID() ||
+		capability.RunID() != payload.RunID ||
+		capability.OwnerID() != payload.EffectiveOwnerID()) {
+		return nil, errors.New("approval capability does not match payload")
+	}
+
+	// Resume as the original caller. The approving administrator is audit data
+	// only and never becomes the runtime identity.
+	ctx := auth.WithAuthContext(base, &auth.AuthContext{
+		UserID:    original.UserID,
+		UserName:  original.UserName,
+		Role:      original.Role,
+		SessionID: original.SessionID,
+	})
+	ctx = hitl.WithRunID(ctx, payload.RunID)
+	if payload.ApprovalMode != "" {
+		ctx = agent.WithApprovalMode(ctx, agent.ApprovalMode(payload.ApprovalMode))
+	}
+	if approved {
+		ctx = hitl.WithApprovalCapability(ctx, capability)
+	} else {
+		ctx = hitl.WithApprovalRejection(ctx, payload)
+	}
+	return ctx, nil
+}
+
+func authenticatedCaller(c *gin.Context) (*auth.AuthContext, bool) {
+	value, exists := c.Get("auth_context")
+	if !exists {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
+		return nil, false
+	}
+	ac, ok := value.(*auth.AuthContext)
+	if !ok || ac == nil || ac.UserID == "" || ac.Role == "" {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid authentication context"})
+		return nil, false
+	}
+	return ac, true
+}
+
+func callerIdentity(ac *auth.AuthContext) hitl.CallerIdentity {
+	return hitl.CallerIdentity{
+		UserID:    ac.UserID,
+		UserName:  ac.UserName,
+		Role:      ac.Role,
+		SessionID: ac.SessionID,
+	}
+}
+
+func canDecide(ac *auth.AuthContext, payload *hitl.InterruptPayload) bool {
+	return ac.Role == "admin" || ac.UserID == payload.EffectiveOwnerID()
+}
+
+func decisionCode(approved bool) string {
+	if approved {
+		return "approval_granted"
+	}
+	return "approval_rejected"
+}
+
+func writeApprovalError(c *gin.Context, err error) {
+	status := http.StatusInternalServerError
+	switch {
+	case errors.Is(err, hitl.ErrApprovalNotFound):
+		status = http.StatusNotFound
+	case errors.Is(err, hitl.ErrApprovalRejected),
+		errors.Is(err, hitl.ErrApprovalExpired),
+		errors.Is(err, hitl.ErrApprovalConsumed),
+		errors.Is(err, hitl.ErrApprovalConflict):
+		status = http.StatusConflict
+	case errors.Is(err, hitl.ErrApprovalMismatch),
+		errors.Is(err, hitl.ErrInvalidApproval):
+		status = http.StatusUnprocessableEntity
+	}
+	c.JSON(status, gin.H{"error": err.Error()})
 }
 
 // Status 运行状态
 func (h *HITLHandler) Status(c *gin.Context) {
-	runID := c.Param("runId")
-	payload, err := h.approvalStore.LoadPayloadIndexed(c.Request.Context(), runID)
+	approvalID := c.Param("runId")
+	payload, err := h.approvalStore.LoadPayloadIndexed(c.Request.Context(), approvalID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -131,5 +344,225 @@ func (h *HITLHandler) Status(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "运行不存在"})
 		return
 	}
+	// 用户隔离：只有发起者或 admin 才能查看
+	ac := c.MustGet("auth_context").(*auth.AuthContext)
+	if ac.Role != "admin" && payload.EffectiveOwnerID() != ac.UserID {
+		c.JSON(http.StatusForbidden, gin.H{"error": "无权查看其他用户的运行状态"})
+		return
+	}
 	c.JSON(http.StatusOK, payload)
+}
+
+// streamResumeOutput 从 ResumeWithParams 的迭代器读取输出并通过 SSE 推送
+// 返回完整的助手回复内容和工具中间消息，用于保存到 checkpoint
+func (h *HITLHandler) streamResumeOutput(
+	c *gin.Context,
+	resumeCtx context.Context,
+	parentApproval *hitl.InterruptPayload,
+	iter *adk.AsyncIterator[*adk.TypedAgentEvent[*schema.Message]],
+) (string, []*schema.Message) {
+	var fullContent string
+	var intermediateMsgs []*schema.Message // 收集恢复过程中的 tool_call/tool_result
+	tracker := newAgentTracker()
+
+	for {
+		event, ok := iter.Next()
+		if !ok {
+			break
+		}
+		if event.Err != nil {
+			logger.Warnf("HITL 恢复执行错误: %s", event.Err.Error())
+
+			// 通知所有活跃 Agent 错误结束
+			for name := range tracker.active {
+				evt := map[string]any{
+					"agent_name": name,
+					"status":     "error",
+				}
+				if mode, ok := h.subAgentModes[name]; ok {
+					evt["approval_mode"] = string(mode)
+				}
+				sseWrite(c, "agent_status", evt)
+			}
+
+			errMsg := FormatAgentError(event.Err.Error())
+			fullContent = errMsg
+			runes := []rune(errMsg)
+			for i := 0; i < len(runes); i += 2 {
+				end := i + 2
+				if end > len(runes) {
+					end = len(runes)
+				}
+				sseWrite(c, "token", map[string]string{"content": string(runes[i:end])})
+				time.Sleep(30 * time.Millisecond)
+			}
+			break
+		}
+
+		if event.Output != nil && event.Output.MessageOutput != nil {
+			mo := event.Output.MessageOutput
+			agentName := event.AgentName
+
+			// --- Agent 状态追踪 ---
+			if agentName != "" && agentName != "supervisor" && !tracker.active[agentName] {
+				tracker.active[agentName] = true
+				displayName := agentDisplayName(agentName)
+				evt := map[string]any{
+					"agent_name":  agentName,
+					"status":      "running",
+					"description": displayName,
+				}
+				if mode, ok := h.subAgentModes[agentName]; ok {
+					evt["approval_mode"] = string(mode)
+				}
+				sseWrite(c, "agent_status", evt)
+			}
+
+			// --- 工具调用事件 ---
+			if mo.Role == schema.Assistant && mo.Message != nil && len(mo.Message.ToolCalls) > 0 {
+				for _, tc := range mo.Message.ToolCalls {
+					argsPreview := tc.Function.Arguments
+					if len(argsPreview) > 200 {
+						argsPreview = argsPreview[:200] + "..."
+					}
+					sseWrite(c, "tool_call", map[string]any{
+						"agent_name": agentName,
+						"tool_name":  tc.Function.Name,
+						"tool_args":  argsPreview,
+					})
+				}
+				intermediateMsgs = append(intermediateMsgs, mo.Message)
+			}
+
+			// --- 工具结果事件 ---
+			if mo.Role == schema.Tool && mo.ToolName != "" {
+				resultPreview := ""
+				if mo.Message != nil && mo.Message.Content != "" {
+					resultPreview = mo.Message.Content
+					if len(resultPreview) > 200 {
+						resultPreview = resultPreview[:200] + "..."
+					}
+				}
+				sseWrite(c, "tool_result", map[string]any{
+					"agent_name":     agentName,
+					"tool_name":      mo.ToolName,
+					"result_preview": resultPreview,
+				})
+
+				// 检测 Agent 结束
+				if tracker.active[mo.ToolName] {
+					delete(tracker.active, mo.ToolName)
+					evt := map[string]any{
+						"agent_name": mo.ToolName,
+						"status":     "done",
+					}
+					if mode, ok := h.subAgentModes[mo.ToolName]; ok {
+						evt["approval_mode"] = string(mode)
+					}
+					sseWrite(c, "agent_status", evt)
+				}
+
+				if mo.Message != nil {
+					intermediateMsgs = append(intermediateMsgs, mo.Message)
+				}
+			}
+
+			// --- 内容流式输出（仅 supervisor 最终回复）---
+			isSupervisorFinal := agentName == "supervisor" || agentName == ""
+			if isSupervisorFinal && mo.Role == schema.Assistant && (mo.Message == nil || len(mo.Message.ToolCalls) == 0) {
+				if mo.IsStreaming && mo.MessageStream != nil {
+					for {
+						chunk, err := mo.MessageStream.Recv()
+						if err != nil {
+							break
+						}
+						if chunk != nil && chunk.Content != "" {
+							fullContent += chunk.Content
+							sseWrite(c, "token", map[string]string{"content": chunk.Content})
+						}
+					}
+				} else if mo.Message != nil && mo.Message.Content != "" {
+					content := mo.Message.Content
+					fullContent += content
+					runes := []rune(content)
+					chunkSize := 2
+					for i := 0; i < len(runes); i += chunkSize {
+						end := i + chunkSize
+						if end > len(runes) {
+							end = len(runes)
+						}
+						sseWrite(c, "token", map[string]string{"content": string(runes[i:end])})
+						time.Sleep(30 * time.Millisecond)
+					}
+				}
+			}
+		}
+
+		// 处理恢复后的再次中断（如多个 HITL 工具连续调用）
+		if event.Action != nil && event.Action.Interrupted != nil {
+			runIDFromCtx := hitl.GetRunID(resumeCtx)
+			identity := auth.GetAuthContext(resumeCtx)
+			if identity == nil || parentApproval == nil || runIDFromCtx == "" {
+				sseWrite(c, "error", map[string]string{
+					"code":    "invalid_approval_context",
+					"message": "resume identity, thread or run is missing",
+				})
+				continue
+			}
+			persisted := false
+			for _, interruptCtx := range event.Action.Interrupted.InterruptContexts {
+				if interruptCtx == nil || !interruptCtx.IsRootCause {
+					continue
+				}
+				request, ok := hitl.ApprovalRequestFromInterruptInfo(interruptCtx.Info)
+				if !ok {
+					continue
+				}
+				_, _ = hitl.TakePendingApprovalForToolCall(runIDFromCtx, request.ToolCallID)
+				next := &hitl.InterruptPayload{
+					ApprovalID: request.ApprovalID,
+					RunID:      runIDFromCtx,
+					OwnerID:    identity.UserID,
+					UserID:     identity.UserID,
+					OriginalCaller: hitl.CallerIdentity{
+						UserID:    identity.UserID,
+						UserName:  identity.UserName,
+						Role:      identity.Role,
+						SessionID: identity.SessionID,
+					},
+					ThreadID:    parentApproval.ThreadID,
+					InterruptID: interruptCtx.ID,
+					ToolCallID:  request.ToolCallID,
+					Question:    request.Description,
+					ToolName:     request.ToolName,
+					ToolArgs:     request.ToolArgs,
+					Status:       hitl.ApprovalStatusPending,
+					ApprovalMode: parentApproval.ApprovalMode,
+				}
+				if err := h.approvalStore.SavePayloadIndexed(resumeCtx, next); err != nil {
+					logger.Debugf("save subsequent approval failed: %s", err)
+					sseWrite(c, "error", map[string]string{
+						"code":    "approval_persistence_failed",
+						"message": "subsequent approval could not be persisted",
+					})
+					continue
+				}
+				persisted = true
+				sseWrite(c, "interrupted", map[string]any{
+					"run_id":            request.ApprovalID,
+					"approval_id":       request.ApprovalID,
+					"checkpoint_run_id": runIDFromCtx,
+					"description":       request.Description,
+					"tool_name":         request.ToolName,
+				})
+			}
+			if !persisted {
+				sseWrite(c, "error", map[string]string{
+					"code":    "invalid_approval_context",
+					"message": "interrupted tool call was not bound to an approval request",
+				})
+			}
+		}
+	}
+	return fullContent, intermediateMsgs
 }

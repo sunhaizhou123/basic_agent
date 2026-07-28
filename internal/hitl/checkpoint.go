@@ -27,7 +27,7 @@ func NewInMemoryCheckpointStore() *InMemoryCheckpointStore {
 }
 
 func (s *InMemoryCheckpointStore) Save(_ context.Context, runID string, state []byte) error {
-	s.data.Store(runID, state)
+	s.data.Store(runID, append([]byte(nil), state...))
 	return nil
 }
 
@@ -36,7 +36,7 @@ func (s *InMemoryCheckpointStore) Load(_ context.Context, runID string) ([]byte,
 	if !ok {
 		return nil, nil
 	}
-	return v.([]byte), nil
+	return append([]byte(nil), v.([]byte)...), nil
 }
 
 func (s *InMemoryCheckpointStore) Delete(_ context.Context, runID string) error {

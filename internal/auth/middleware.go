@@ -64,11 +64,16 @@ func AuthMiddleware(store SessionStore, userStore UserStore) gin.HandlerFunc {
 }
 
 func extractToken(c *gin.Context) string {
-	token := c.GetHeader("Authorization")
-	if token != "" {
-		return strings.TrimPrefix(token, "Bearer ")
+	header := strings.TrimSpace(c.GetHeader("Authorization"))
+	if header != "" {
+		const prefix = "Bearer "
+		if strings.HasPrefix(header, prefix) {
+			if token := strings.TrimSpace(strings.TrimPrefix(header, prefix)); token != "" {
+				return token
+			}
+		}
 	}
-	token, _ = c.Cookie("session_id")
+	token, _ := c.Cookie("session_id")
 	return token
 }
 

@@ -35,6 +35,10 @@ func SetupRouter(
 	chatHandler *ChatHandler,
 	hitlHandler *HITLHandler,
 	memoryHandler *MemoryHandler,
+	toolHandler *ToolHandler,
+	taskHandler *TaskHandler,
+	bgHandler *BackgroundHandler,
+	skillHandler *SkillHandler,
 ) {
 	api := r.Group("/api/v1")
 
@@ -43,6 +47,7 @@ func SetupRouter(
 	authGroup := api.Group("/auth")
 	{
 		authGroup.POST("/login", authHandler.Login)
+		authGroup.POST("/register", authHandler.Register)
 	}
 
 	// 需要认证的路由
@@ -65,6 +70,11 @@ func SetupRouter(
 		// 聊天
 		authorized.POST("/chat/send", chatHandler.Send)
 		authorized.GET("/chat/history/:threadId", chatHandler.History)
+		authorized.GET("/chat/threads", chatHandler.ListThreads)
+		authorized.POST("/chat/threads", chatHandler.CreateThread)
+		authorized.PUT("/chat/threads/:threadId", chatHandler.UpdateThread)
+		authorized.DELETE("/chat/threads/:threadId", chatHandler.DeleteThread)
+		authorized.GET("/chat/context/:threadId", chatHandler.ContextInfo)
 
 		// 人机协同
 		authorized.GET("/hitl/pending", hitlHandler.Pending)
@@ -72,8 +82,29 @@ func SetupRouter(
 		authorized.POST("/hitl/reject/:runId", hitlHandler.Reject)
 		authorized.GET("/hitl/status/:runId", hitlHandler.Status)
 
-		// 记忆
+		// 记忆（包含偏好管理）
 		authorized.GET("/memory/:userId", memoryHandler.GetMemory)
 		authorized.POST("/memory/:userId", memoryHandler.PutMemory)
+		authorized.POST("/memory/:userId/preferences/parse", memoryHandler.ParsePreferences)
+		authorized.PUT("/memory/:userId/preferences", memoryHandler.PutPreferences)
+		authorized.DELETE("/memory/:userId/preferences/:category", memoryHandler.DeletePreference)
+
+		// 工具
+		authorized.GET("/tools", toolHandler.ListTools)
+
+		// 任务追踪
+		authorized.GET("/tasks", taskHandler.ListTasks)
+		authorized.POST("/tasks", taskHandler.CreateTask)
+		authorized.GET("/tasks/:id", taskHandler.GetTask)
+		authorized.PUT("/tasks/:id", taskHandler.UpdateTask)
+		authorized.DELETE("/tasks/:id", taskHandler.DeleteTask)
+
+		// 后台任务
+		authorized.GET("/background", bgHandler.ListBackgroundTasks)
+		authorized.GET("/background/:id", bgHandler.GetBackgroundTask)
+		authorized.POST("/background/:id/stop", bgHandler.StopBackgroundTask)
+
+		// 技能
+		authorized.GET("/skills", skillHandler.ListSkills)
 	}
 }

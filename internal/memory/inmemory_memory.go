@@ -16,6 +16,12 @@ func NewInMemoryMemoryStore() *InMemoryMemoryStore {
 }
 
 func (s *InMemoryMemoryStore) Put(_ context.Context, userID string, key string, value string) error {
+	if err := validateMemoryScope(userID, key, true); err != nil {
+		return err
+	}
+	if err := validateMemoryValue(value); err != nil {
+		return err
+	}
 	v, _ := s.data.LoadOrStore(userID, &sync.Map{})
 	m := v.(*sync.Map)
 	m.Store(key, value)
@@ -23,6 +29,9 @@ func (s *InMemoryMemoryStore) Put(_ context.Context, userID string, key string, 
 }
 
 func (s *InMemoryMemoryStore) Get(_ context.Context, userID string, key string) (string, error) {
+	if err := validateMemoryScope(userID, key, true); err != nil {
+		return "", err
+	}
 	v, ok := s.data.Load(userID)
 	if !ok {
 		return "", nil
@@ -36,6 +45,9 @@ func (s *InMemoryMemoryStore) Get(_ context.Context, userID string, key string) 
 }
 
 func (s *InMemoryMemoryStore) List(_ context.Context, userID string) (map[string]string, error) {
+	if err := validateMemoryScope(userID, "", false); err != nil {
+		return nil, err
+	}
 	v, ok := s.data.Load(userID)
 	if !ok {
 		return map[string]string{}, nil
@@ -50,6 +62,9 @@ func (s *InMemoryMemoryStore) List(_ context.Context, userID string) (map[string
 }
 
 func (s *InMemoryMemoryStore) Delete(_ context.Context, userID string, key string) error {
+	if err := validateMemoryScope(userID, key, true); err != nil {
+		return err
+	}
 	v, ok := s.data.Load(userID)
 	if !ok {
 		return nil

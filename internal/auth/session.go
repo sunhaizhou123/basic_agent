@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"strings"
 	"sync"
 	"time"
 )
@@ -41,7 +42,13 @@ func NewInMemorySessionStore(ttl int64) *InMemorySessionStore {
 }
 
 func (s *InMemorySessionStore) Create(_ context.Context, userID string) (*Session, error) {
-	id := generateSessionID()
+	if strings.TrimSpace(userID) == "" {
+		return nil, ErrSessionInvalid
+	}
+	id, err := generateSessionID()
+	if err != nil {
+		return nil, err
+	}
 	now := time.Now().Unix()
 	sess := &Session{
 		ID:        id,
@@ -50,20 +57,25 @@ func (s *InMemorySessionStore) Create(_ context.Context, userID string) (*Sessio
 		ExpiresAt: now + s.ttl,
 	}
 	s.sessions.Store(id, sess)
-	return sess, nil
+	copy := *sess
+	return &copy, nil
 }
 
 func (s *InMemorySessionStore) Get(_ context.Context, sessionID string) (*Session, error) {
+	if strings.TrimSpace(sessionID) == "" {
+		return nil, ErrSessionInvalid
+	}
 	v, ok := s.sessions.Load(sessionID)
 	if !ok {
 		return nil, ErrSessionInvalid
 	}
 	sess := v.(*Session)
-	if time.Now().Unix() > sess.ExpiresAt {
+	if time.Now().Unix() >= sess.ExpiresAt {
 		s.sessions.Delete(sessionID)
 		return nil, ErrSessionInvalid
 	}
-	return sess, nil
+	copy := *sess
+	return &copy, nil
 }
 
 func (s *InMemorySessionStore) Delete(_ context.Context, sessionID string) error {
@@ -71,8 +83,10 @@ func (s *InMemorySessionStore) Delete(_ context.Context, sessionID string) error
 	return nil
 }
 
-func generateSessionID() string {
+func generateSessionID() (string, error) {
 	b := make([]byte, 16)
-	rand.Read(b)
-	return hex.EncodeToString(b)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
 }
