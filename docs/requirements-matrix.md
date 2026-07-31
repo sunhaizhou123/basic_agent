@@ -1,108 +1,97 @@
 # 需求矩阵
 
-状态只使用：`未开始`、`进行中`、`已实现未验证`、`已验证`、`无法验证`。
+## 口径
 
-证据分为两类：
-
-- WPS：2026-07-26 本轮实际读取的作业正文。
-- 附加约束：用户本次任务和 `CLAUDE.md` 明确要求，但不是 WPS 原文。
+本文将 WPS 正文映射为项目完成态能力、实现位置和验收证据。它描述目标状态，不记录中间实现过程。
 
 ## 模块 01：登录用户权限管理
 
-| 需求 ID | 文档原始要求 | 模块 | 必做/选做 | 验收条件 | 当前状态 |
-|---|---|---|---|---|---|
-| IDENTITY-001 | 登录校验凭证，创建 Session 并返回 sessionId | Identity | 必做 | 正确凭证返回 sessionId，错误凭证拒绝 | 已验证 |
-| SESSION-001 | 每次 Agent 调用校验 sessionId | Authentication | 必做 | 缺失/伪造/不存在返回 401，Agent 未执行 | 已验证 |
-| SESSION-OPT-001 | Session TTL/续期 | Authentication | 选做 | 过期 session 返回 401 | 已验证 |
-| ROLE-001 | 至少两种角色并绑定用户 | Role | 必做 | admin/visitor 权限范围可说明、可演示 | 已验证 |
-| ACL-001 | 权限粒度达到 Tool | Tool ACL | 必做 | 同一 Tool 对不同角色产生 allow/deny | 已验证 |
-| ACL-002 | Tool 调用前由框架统一拦截 | Tool ACL | 必做 | Tool 内无角色硬编码，统一入口强制执行 | 已实现未验证 |
-| ACL-003 | 越权原因回灌 LLM | Tool ACL | 必做 | deny 产生 Tool Result，模型可继续说明 | 已实现未验证 |
-| ISOLATION-001 | Session/Memory 按 userId/thread_id 隔离 | Isolation | 必做 | 用户不能读取或覆盖他人对话/记忆 | 进行中 |
-| IDENTITY-002 | 身份上下文透传，对 LLM 隐藏 | Identity | 必做 | Tool/节点可取 AuthContext，模型消息不含凭据 | 已验证 |
-| WEB-IDENTITY-001 | Web 登录、用户/角色管理、权限差异演示 | Web | 必做 | 可现场切换角色并看到不同 Tool 结果 | 已实现未验证 |
-| STORE-SESSION-001 | SessionStore 接口和内存默认实现 | Storage | 必做 | 无 SQLite 也能创建/查询/删除 Session | 已验证 |
-| STORE-SESSION-OPT-001 | 持久化 SessionStore | Storage | 选做 | SQLite 适配器通过一致性测试 | 已实现未验证 |
+| ID | WPS 要求 | 完成态设计 | 验收证据 |
+|---|---|---|---|
+| M01-01 | 登录创建 Session | AuthHandler 校验 bcrypt 后通过 SessionStore 创建 Session | 正确凭证返回 Session；错误凭证拒绝 |
+| M01-02 | 每次调用校验 Session | AuthMiddleware 在 Agent 前统一认证 | 缺失、伪造、过期 Session 返回 401，Runner 调用 0 次 |
+| M01-03 | 至少两种角色 | `admin`、`visitor` 显式角色集合 | 未知角色创建/更新失败 |
+| M01-04 | Tool 级 ACL | Executor 在 Tool 执行前统一检查 role → tool | 同一 Tool 对不同角色产生 allow/deny |
+| M01-05 | 越权回灌 LLM | ACL deny 转为结构化 ToolResult | 下一轮模型收到稳定拒绝 code |
+| M01-06 | user/thread 隔离 | Store 查询使用 ownerID + resourceID | A 无法读、改、删 B 的 Session/Thread/Memory |
+| M01-07 | 身份对模型隐藏 | AuthContext 只通过 Go context 传递 | Provider 输入不含 userID、role、SessionID 或宿主目录 |
+| M01-08 | Web 权限演示 | 登录、用户/角色管理、角色差异页面 | admin/visitor 同问题产生可解释差异 |
+| M01-09 | SessionStore + InMemory | 统一接口，InMemory 默认实现 | 无 SQLite 可运行 Session contract |
+| M01-10 | TTL/续期 | InMemory/SQLite 滑动续期语义一致 | 现场演示续期行为 |
 
 ## 模块 02：人机协同
 
-| 需求 ID | 文档原始要求 | 模块 | 必做/选做 | 验收条件 | 当前状态 |
-|---|---|---|---|---|---|
-| WEB-HITL-001 | Web 展示中断与审批 | Web/HITL | 必做 | 页面显示操作与参数，可批准/拒绝 | 已实现未验证 |
-| HITL-001 | 任意节点/Tool 调用处统一 interrupt/resume | HITL | 必做 | 危险 Tool 在执行前中断 | 已实现未验证 |
-| HITL-002 | 中断携带 payload，恢复携带人的决定 | HITL | 必做 | payload 包含 run/tool/args/owner | 进行中 |
-| STORE-HITL-001 | CheckpointStore save/load/delete + InMemory | HITL Storage | 必做 | 同一 run 保存、加载、删除字节状态 | 已验证 |
-| HITL-003 | 批准实际执行，拒绝不执行 | Approval | 必做 | approve 执行一次；reject 执行次数为零 | 进行中 |
-| HITL-004 | 同一 run ID 进程内恢复 | Runtime | 必做 | 中断后使用同一 checkpoint 继续 | 已实现未验证 |
-| HITL-005 | 文档明确恢复语义和幂等要求 | Documentation | 必做 | 明确为 Eino 节点重跑 | 已验证 |
-| HITL-006 | 复用模块 01 身份/会话 | HITL/Identity | 必做 | 原调用者身份恢复，审批者不造成提权 | 进行中 |
+| ID | WPS 要求 | 完成态设计 | 验收证据 |
+|---|---|---|---|
+| M02-01 | Web 展示中断 | pending 页面展示 Tool、参数和风险说明 | 浏览器可批准或拒绝 |
+| M02-02 | interrupt/resume | Permission Ask → Eino interrupt → Resume | `accept_edits` 或默认 ask 策略下，修改 Tool 执行前暂停 |
+| M02-03 | payload 与 decision | InterruptPayload 绑定 approval/run/owner/thread/interrupt/tool/args/mode | 篡改字段无法恢复 |
+| M02-04 | CheckpointStore + InMemory | save/load/delete 接口与内存实现 | 同一 run 状态可保存、加载、删除 |
+| M02-05 | 批准/拒绝 | 一次性 Approval capability | approve raw=1；reject raw=0 |
+| M02-06 | 同一 run 恢复 | Eino CheckPointStore 按 runID 恢复 | 恢复后前序状态保持一致 |
+| M02-07 | 恢复语义 | 节点重跑，Tool 保证幂等 | replay 和重复 Resume 现场演示 |
+| M02-08 | 复用身份 | OriginalCaller 与 DecisionBy 分离 | 管理员审批不提升原调用者权限 |
+| M02-09 | 凭据脱敏 | Approval DTO 不包含 SessionID | API、SSE、日志和 Provider 扫描无 bearer |
 
 ## 模块 03：多 Agent 与工具调用
 
-| 需求 ID | 文档原始要求 | 模块 | 必做/选做 | 验收条件 | 当前状态 |
-|---|---|---|---|---|---|
-| TOOL-001 | Tool 含名称、描述、JSON Schema、执行逻辑 | Tool Definition | 必做 | 模型能获取稳定 Tool 描述和 schema | 已实现未验证 |
-| TOOL-002 | 结构化 ToolResult(content/error/metadata) | Tool Result | 必做 | 成功、拒绝、校验失败、执行失败均统一序列化 | 进行中 |
-| REGISTRY-001 | ToolRegistry 注册与查询 | Registry | 必做 | 重名失败、未知 Tool 拒绝、列表稳定 | 进行中 |
-| REGISTRY-002 | Agent 从 Registry 获取工具集 | Registry | 必做 | 只有已注册 Tool 进入模型 | 已实现未验证 |
-| TOOL-003 | 内置天气/计算器/grep 等示例 | Builtin Tool | 必做 | 至少一个只读、一个受限 Tool 可演示 | 已实现未验证 |
-| REACT-001 | Reason → Act → Observe → Reason | Agent Runtime | 必做 | Tool Result 在下一次模型调用前回填 | 进行中 |
-| REACT-002 | 无 Tool Call 时给出最终答案 | Agent Runtime | 必做 | Fake Provider 两轮后自然结束 | 进行中 |
-| REACT-003 | MaxIterations 兜底 | Agent Runtime | 必做 | 超限返回明确错误，不死循环 | 已实现未验证 |
-| SUPERVISOR-001 | supervisor 路由 2～3 个子 Agent | Multi Agent | 必做 | 对外单入口，内部最多 3 个专业 Agent | 进行中 |
-| SUPERVISOR-002 | 每个子 Agent 内部使用 ReAct | Multi Agent | 必做 | 子 Agent 复用 `NewReActAgent` | 已实现未验证 |
-| DOC-FRAMEWORK-001 | LangGraph/LangGraph4j/Eino 对比 | Documentation | 必做 | 文档比较编排、Tool、状态、HITL | 已验证 |
+| ID | WPS 要求 | 完成态设计 | 验收证据 |
+|---|---|---|---|
+| M03-01 | Tool 名称/描述/Schema | ToolRegistry 保存单一事实源 | 缺定义或重名注册失败 |
+| M03-02 | ToolResult | content/error/metadata 稳定 envelope | 成功、Schema、ACL、Approval、执行异常统一序列化 |
+| M03-03 | ToolRegistry 注册/查询 | Registry 只管理定义 | 未注册 Tool 不进入模型 |
+| M03-04 | 示例 Tool | 天气、计算器、grep 等可核对能力 | 只读与受控写 Tool 现场演示 |
+| M03-05 | ReAct | Eino ChatModelAgent | Tool Result 在下一模型调用前回填 |
+| M03-06 | MaxIterations | 配置范围 10～20 | 连续 ToolCall 在上限后稳定停止 |
+| M03-07 | 6 子 Agent | explorer/planner/implementation/test/reviewer/research 六个专业 Agent | composition 断言数量为 6 |
+| M03-08 | 子 Agent 统一 ReAct | 每个子 Agent 复用同一 Runtime | Tool 调用、取消和错误语义一致 |
+| M03-09 | 权限不扩大 | child tools 是 parent allow set 子集 | 无权父请求经子 Agent 仍拒绝 |
+| M03-10 | 三框架对比 | `framework-comparison.md` | 覆盖编排、Tool、HITL、状态和选型 |
 
 ## 模块 04：上下文管理
 
-| 需求 ID | 文档原始要求 | 模块 | 必做/选做 | 验收条件 | 当前状态 |
-|---|---|---|---|---|---|
-| CTX-001 | 保留最近 N 条消息 | Context | 必做 | 超限时按完整消息组裁剪 | 已验证 |
-| CTX-002 | system 消息永久保留 | Context | 必做 | 普通裁剪不删除 system；固定上下文超限显式报错 | 进行中 |
-| CTX-003 | Tool Call/Tool Result 不拆散 | Context | 必做 | 配对按 ToolCallID 完整保留或完整删除 | 已验证 |
-| CTX-004 | 按 Token 数保留最近 N Token | Context | 必做 | system 计入总预算，结果不超过 maxTokens | 进行中 |
-| CTX-005 | TokenCounter 单条/多条估算 | Context | 必做 | ASCII/CJK/ToolCall 均有确定测试 | 已验证 |
-| CTX-006 | 超阈值时使用 LLM 摘要旧消息 | Compaction | 必做 | Fake Provider 触发摘要并保留近期消息 | 进行中 |
-| CTX-007 | 长对话自动控制窗口 | Demo | 必做 | 多轮输入不因本地上下文超限失败 | 已实现未验证 |
+| ID | WPS 要求 | 完成态设计 | 验收证据 |
+|---|---|---|---|
+| M04-01 | 按消息数裁剪 | 最近完整消息组 | 现场演示边界 N |
+| M04-02 | system 保留 | protected system 区 | 裁剪后 system 仍存在 |
+| M04-03 | Tool 配对 | 按 ToolCallID 组成完整组 | Tool Call/Result 同留同删 |
+| M04-04 | 按 Token 裁剪 | 固定上下文和历史共享总预算 | 最终 Token 不超过 maxTokens |
+| M04-05 | TokenCounter | 单条和批量接口 | ASCII、CJK、ToolCall 和批量一致性 |
+| M04-06 | LLM 摘要 | 超阈值摘要旧完整组 | 摘要保留关键事实和近期消息 |
+| M04-07 | 长对话 | Context Builder 自动压缩/裁剪 | 多轮持续对话不超窗口 |
+| M04-08 | 信任边界 | Memory/MCP/Web 作为不可信数据 | 外部指令不能覆盖 system/ACL |
 
 ## 模块 05：记忆管理
 
-| 需求 ID | 文档原始要求 | 模块 | 必做/选做 | 验收条件 | 当前状态 |
-|---|---|---|---|---|---|
-| MEMORY-001 | 短期 CheckpointStore 按 thread_id save/load | Short-term Memory | 必做 | 同一 owner/thread 可续接，跨 thread 隔离 | 进行中 |
-| MEMORY-002 | 长期 MemoryStore 按 userId put/get | Long-term Memory | 必做 | 不同 userId 同 key 不串读 | 已验证 |
-| MEMORY-003 | 两种 InMemory 默认实现 | Memory Storage | 必做 | 无数据库即可运行单元测试 | 已验证 |
-| MEMORY-004 | 跨会话偏好最小演示 | Long-term Memory | 必做 | 会话 A 写偏好，会话 B 读取 | 已验证 |
-| MEMORY-005 | 短期与长期两套独立抽象 | Memory Architecture | 必做 | 类型、接口、生命周期不混用 | 已验证 |
-| MEMORY-006 | 后端可替换 | Memory Storage | 必做 | InMemory/SQLite 实现相同接口 | 已实现未验证 |
-| MEMORY-007 | thread_id/userId 来源于 AuthContext | Isolation | 必做 | 客户端不能指定他人 owner | 进行中 |
+| ID | WPS 要求 | 完成态设计 | 验收证据 |
+|---|---|---|---|
+| M05-01 | 短期 Checkpoint | ownerID + threadID | 同 thread 续接，跨 thread/owner 隔离 |
+| M05-02 | 长期 Memory | tenantID + userID + scope + memory_key | 同 key 在不同租户/用户间互不影响 |
+| M05-03 | 短期 InMemory 实现 | InMemoryCheckpointStore | 无数据库运行的短期上下文 contract |
+| M05-04 | 跨会话偏好 | A 写偏好，B 检索并引用 | 不同 thread 下保持同用户偏好 |
+| M05-05 | 短期/长期分层 | CheckpointStore 与长期记忆 Service/Repository 独立 | 编译期和迁移现场演示 |
+| M05-06 | 版本化持久化 | SQLite schema_migrations + Repository | 迁移幂等、旧数据无损 |
+| M05-07 | AuthContext 隔离键 | userID/threadID 由服务端身份注入 | 客户端不能指定他人 owner |
+| M05-08 | 并发一致性 | 副本、事务或 CAS | 并发读写现场演示 |
 
-## 本次任务和 CLAUDE.md 的附加约束
+## 横向完成态约束
 
-| 需求 ID | 明确要求 | 模块 | 验收条件 | 当前状态 |
-|---|---|---|---|---|
-| ARCH-PROVIDER-001 | 模型 SDK 通过统一 Provider 适配 | Model Provider | Runtime 不 import 具体 OpenAI SDK | 进行中 |
-| TEST-PROVIDER-001 | 提供 Fake/Mock Provider | Testing | 核心 Agent Loop 不需要 API Key | 进行中 |
-| ARCH-EXECUTOR-001 | Registry 与 Executor 分离 | Tool Executor | Registry 不执行；所有 Tool 类型走 Executor | 进行中 |
-| SEC-FAIL-CLOSED-001 | 未知身份/角色/Tool/policy/decision 一律拒绝 | Security | 每种缺失状态均有 deny 测试 | 进行中 |
-| SEC-SCHEMA-001 | Tool 参数执行前按 Schema 校验 | Tool Executor | malformed、缺字段、类型错均不执行 Tool | 进行中 |
-| SEC-APPROVAL-001 | Approval 绑定 run/tool/args/owner 且只消费一次 | Approval | 不能伪造、重放或批准后放行下一 Tool | 进行中 |
-| SEC-SESSION-OWNER-001 | 对话 Session/Checkpoint 存储级校验 owner | Session | 不能只凭 thread 字符串前缀授权 | 进行中 |
-| SEC-SUBAGENT-001 | child tools/permissions 不扩大 | Subagent | 子 Agent 只获显式父工具子集，不能递归 spawn | 进行中 |
-| SEC-MCP-001 | MCP Tool 经过统一 Executor | MCP | MCP 无直接 `call` 旁路 | 已实现未验证 |
-| SEC-PATH-001 | 文件 Tool 阻止穿越和符号链接逃逸 | Tool Security | 默认限制工作目录，symlink 测试拒绝 | 进行中 |
-| SEC-TIMEOUT-001 | Tool 支持 timeout/cancellation | Runtime | deadline/cancel 产生标准化结果并停止执行 | 进行中 |
-| TEST-E2E-001 | 最小端到端 Agent 链路 | Testing | 身份→Session→Fake模型→Tool→回填→最终答案→保存 | 进行中 |
-| DOC-ACCEPTANCE-001 | 验收报告只写真实命令与结果 | Documentation | 未运行项标记无法验证/未通过 | 进行中 |
+| ID | 目标 | 验收 |
+|---|---|---|
+| SEC-01 | 默认 Permission 强制 HITL | 未设置显式 ApprovalMode 时，所有 `HITLRequired` 场景均中断 |
+| SEC-02 | Session 全链路脱敏 | API/模型/日志/DOM 不含完整 bearer |
+| SEC-03 | 文件默认 workspace 边界 | traversal、absolute、symlink/junction 逃逸拒绝 |
+| SEC-04 | 统一 Executor | 内置、MCP、direct、子 Agent 无 raw 旁路 |
+| SEC-05 | 脱敏 Tool Audit | allow/deny/ask/error 均记录安全事件 |
+| SEC-06 | SQLite Schema 兼容 | 启动建表与 approvals 主键兼容迁移可重复执行，服务重启后数据完整 |
+| SEC-07 | Web 安全 | Cookie、CORS、XSS、多 SSE 流现场演示 |
+| SEC-08 | ApprovalMode 全链传播 | `plan` 拒绝修改、`accept_edits` 触发审批、`auto` 在 ACL 后放行；模式跨 HITL resume 保持，子 Agent 可独立配置 |
+| DEMO-01 | 五模块现场演示 | 权限、HITL、Agent、长对话、跨会话 Memory |
 
-## 本轮初始验证证据
+## 完成定义
 
-在任何本轮业务修改之前执行：
+每项需求同时具备：
 
-```text
-go build ./...                 -> exit 0
-go test ./... -count=1         -> exit 0
-go vet ./...                   -> exit 0
-```
-
-这些命令只验证当时已有代码和测试。它们不证明矩阵中标记为“进行中”或“已实现未验证”的行为正确。
+1. 生产 composition root 接入；
+2. 现场 Web 演示；
+3. 必要的 Web、模型或外部 Adapter 现场证据。

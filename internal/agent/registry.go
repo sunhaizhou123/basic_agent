@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -26,39 +25,6 @@ type ToolMeta struct {
 	HITLRequired  bool // 显式标记：始终需要 HITL（不受 admin bypass 影响）
 	HITLAdminSkip bool // admin 跳过 HITL，visitor 需审批（如 edit）
 	Delegation    bool // 调用静态子 Agent；仍必须经过 Executor、超时与审计
-}
-
-// toolNameCN 工具名中文映射
-var toolNameCN = map[string]string{
-	"delete_user":        "删除用户",
-	"write":             "写入文件",
-	"edit":              "编辑文件",
-	"bash":              "执行命令",
-	"notebook_edit":     "编辑 Notebook",
-	"delete_thread":     "删除对话线程",
-	"delete_memory":     "删除记忆",
-	"delete_session":    "终止会话",
-}
-
-// formatApprovalDesc 将工具名+参数格式化为人类可读的审批描述
-func formatApprovalDesc(toolName, argumentsJSON string) string {
-	label := toolNameCN[toolName]
-	if label == "" {
-		label = toolName
-	}
-
-	// 尝试解析 JSON 参数，转为 key=value 格式
-	args := argumentsJSON
-	var m map[string]any
-	if err := json.Unmarshal([]byte(argumentsJSON), &m); err == nil {
-		parts := make([]string, 0, len(m))
-		for k, v := range m {
-			parts = append(parts, fmt.Sprintf("%s=%v", k, v))
-		}
-		args = strings.Join(parts, ", ")
-	}
-
-	return fmt.Sprintf("%s(%s)", label, args)
 }
 
 // ToolRegistry 工具注册中心
@@ -263,6 +229,17 @@ func (r *ToolRegistry) RegisterAllTools() error {
 		return fmt.Errorf("注册写入工具失败: %w", err)
 	}
 	if err := r.RegisterWithMeta(writeTool, ToolMeta{Destructive: true, HITLAdminSkip: true}); err != nil {
+		return err
+	}
+
+	batchWriteTool, err := utils.InferTool[builtintools.BatchWriteParams, string](
+		"batch_write", "一次写入同一任务的多个文件并自动创建父目录；用于将项目创建合并为一次审批",
+		builtintools.BatchWriteTool,
+	)
+	if err != nil {
+		return fmt.Errorf("注册批量写入工具失败: %w", err)
+	}
+	if err := r.RegisterWithMeta(batchWriteTool, ToolMeta{Destructive: true, HITLAdminSkip: true}); err != nil {
 		return err
 	}
 
@@ -675,10 +652,32 @@ func (r *ToolRegistry) RegisterAllTools() error {
 		return err
 	}
 
+	// --- 代码上下文搜索工具 ---
+	codeSearchTool, err := utils.InferTool[builtintools.CodeSearchParams, string](
+		"code_search", "在文件中搜索正则表达式并显示上下文行（类似 grep -C）",
+		builtintools.CodeSearchTool,
+	)
+	if err != nil {
+		return fmt.Errorf("注册代码搜索工具失败: %w", err)
+	}
+	if err := r.RegisterWithMeta(codeSearchTool, ToolMeta{ReadOnly: true}); err != nil {
+		return err
+	}
+
+	// --- 记忆搜索工具 ---
+	memorySearchTool, err := utils.InferTool[builtintools.MemorySearchParams, string](
+		"memory_search", "按关键词搜索长期记忆并按相关性排序",
+		builtintools.MemorySearchTool,
+	)
+	if err != nil {
+		return fmt.Errorf("注册记忆搜索工具失败: %w", err)
+	}
+	if err := r.RegisterWithMeta(memorySearchTool, ToolMeta{ReadOnly: true}); err != nil {
+		return err
+	}
+
 	return nil
 }
-
-// RegisterBuiltinTools 注册原有内置工具（向后兼容）
 // 已废弃，请使用 RegisterAllTools
 func (r *ToolRegistry) RegisterBuiltinTools() error {
 	return r.RegisterAllTools()

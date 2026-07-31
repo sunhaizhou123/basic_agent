@@ -47,7 +47,10 @@ func createTables(db *sql.DB) error {
 	if err := createAllTables(db); err != nil {
 		return err
 	}
-	return migrateApprovalsTable(db)
+	if err := migrateApprovalsTable(db); err != nil {
+		return err
+	}
+	return applySchemaMigrations(db)
 }
 
 func createAllTables(db *sql.DB) error {
@@ -72,12 +75,6 @@ func createAllTables(db *sql.DB) error {
 			checkpoint_json TEXT,
 			created_at      INTEGER NOT NULL,
 			updated_at      INTEGER NOT NULL
-		)`,
-		`CREATE TABLE IF NOT EXISTS memories (
-			user_id TEXT NOT NULL,
-			key     TEXT NOT NULL,
-			value   TEXT NOT NULL,
-			PRIMARY KEY (user_id, key)
 		)`,
 		`CREATE TABLE IF NOT EXISTS approvals (
 			approval_id     TEXT PRIMARY KEY,

@@ -65,17 +65,32 @@ func (s *InMemorySessionStore) Get(_ context.Context, sessionID string) (*Sessio
 	if strings.TrimSpace(sessionID) == "" {
 		return nil, ErrSessionInvalid
 	}
-	v, ok := s.sessions.Load(sessionID)
-	if !ok {
-		return nil, ErrSessionInvalid
+	for {
+		v, ok := s.sessions.Load(sessionID)
+		if !ok {
+			return nil, ErrSessionInvalid
+		}
+		current := v.(*Session)
+		now := time.Now().Unix()
+		if now >= current.ExpiresAt {
+			// 仅删除本次读取到的过期快照，避免误删并发替换的新值。
+			if s.sessions.CompareAndDelete(sessionID, current) {
+				return nil, ErrSessionInvalid
+			}
+			continue
+		}
+
+		// Session 快照一旦放入 sync.Map 就不再原地修改。滑动续期通过
+		// CAS 发布新快照，既避免共享指针数据竞争，也与并发删除保持线性一致。
+		renewed := *current
+		renewed.ExpiresAt = now + s.ttl
+		if !s.sessions.CompareAndSwap(sessionID, current, &renewed) {
+			continue
+		}
+
+		result := renewed
+		return &result, nil
 	}
-	sess := v.(*Session)
-	if time.Now().Unix() >= sess.ExpiresAt {
-		s.sessions.Delete(sessionID)
-		return nil, ErrSessionInvalid
-	}
-	copy := *sess
-	return &copy, nil
 }
 
 func (s *InMemorySessionStore) Delete(_ context.Context, sessionID string) error {

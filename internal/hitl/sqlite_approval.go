@@ -213,6 +213,56 @@ func (a *SQLiteApprovalStore) Reject(ctx context.Context, decision ApprovalDecis
 	return clonePayload(payload), nil
 }
 
+// Suggest transitions an approval to suggested (soft rejection with feedback).
+func (a *SQLiteApprovalStore) Suggest(ctx context.Context, decision ApprovalDecision) (*InterruptPayload, error) {
+	if err := decision.validate(); err != nil {
+		return nil, err
+	}
+	now := decision.decisionTime()
+
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin suggestion transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	payload, err := scanApprovalRow(tx.QueryRowContext(
+		ctx,
+		approvalSelectByApprovalID,
+		decision.approvalID(),
+	))
+	if err != nil {
+		return nil, err
+	}
+	if err := validatePendingDecision(payload, now); err != nil {
+		if errors.Is(err, ErrApprovalExpired) && payload != nil && payload.Status == ApprovalStatusPending {
+			payload.Status = ApprovalStatusExpired
+			if updateErr := updateDecisionPayload(ctx, tx, payload, ApprovalStatusPending); updateErr != nil {
+				return nil, updateErr
+			}
+			if commitErr := tx.Commit(); commitErr != nil {
+				return nil, commitErr
+			}
+		}
+		return nil, err
+	}
+	if payload.EffectiveOwnerID() != decision.ExpectedOwnerID {
+		return nil, ErrApprovalMismatch
+	}
+	payload.Status = ApprovalStatusSuggested
+	payload.Reason = decision.Reason
+	payload.DecisionBy = decision.Decider
+	payload.DecisionAt = now.Unix()
+	payload.capabilityHash = ""
+	if err := updateDecisionPayload(ctx, tx, payload, ApprovalStatusPending); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit suggestion: %w", err)
+	}
+	return clonePayload(payload), nil
+}
+
 func (a *SQLiteApprovalStore) consume(ctx context.Context, token string, now time.Time) error {
 	if token == "" {
 		return ErrApprovalMismatch

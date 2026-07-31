@@ -7,12 +7,17 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"basic_agent/internal/auth"
 )
 
-const allowedDirEnv = "ALLOWED_DIR"
+const (
+	allowedDirEnv      = "ALLOWED_DIR"
+	agentDBPathEnv     = "DB_PATH"
+	defaultAgentDBPath = "./data/agent.db"
+)
 
 // safePath 校验文件工具使用的路径，并返回解析符号链接后的绝对路径。
 //
@@ -85,6 +90,14 @@ func checkAgentDataAccess(ctx context.Context, absPath string) error {
 		return nil
 	}
 
+	databasePath, err := isConfiguredAgentDatabasePath(absPath)
+	if err != nil {
+		return fmt.Errorf("无法校验 Agent 数据库路径: %w", err)
+	}
+	if databasePath {
+		return fmt.Errorf("安全策略：访客无法访问 Agent 系统数据库（%s）。如需操作，请联系管理员", filepath.Base(absPath))
+	}
+
 	parts := strings.FieldsFunc(absPath, func(r rune) bool {
 		return r == '/' || r == '\\'
 	})
@@ -97,11 +110,69 @@ func checkAgentDataAccess(ctx context.Context, absPath string) error {
 	return nil
 }
 
+// isConfiguredAgentDatabasePath 只保护本进程实际配置的 Agent 数据库及其
+// WAL/SHM 文件。普通项目自己的 data 目录或 SQLite 文件不属于 Agent 系统数据。
+func isConfiguredAgentDatabasePath(absPath string) (bool, error) {
+	paths, err := configuredAgentDatabasePaths()
+	if err != nil {
+		return false, err
+	}
+	for _, candidate := range paths {
+		if pathsEqual(absPath, candidate) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func configuredAgentDatabasePaths() ([]string, error) {
+	configured := strings.TrimSpace(os.Getenv(agentDBPathEnv))
+	if configured == "" {
+		configured = defaultAgentDBPath
+	}
+
+	dbAbs, err := filepath.Abs(filepath.Clean(configured))
+	if err != nil {
+		return nil, err
+	}
+
+	var paths []string
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		candidate := filepath.Clean(dbAbs + suffix)
+		paths = appendUniquePath(paths, candidate)
+
+		// 同时比较解析 symlink/junction 后的真实数据库路径，防止通过别名访问。
+		resolved, resolveErr := resolveWithExistingAncestor(candidate)
+		if resolveErr == nil {
+			paths = appendUniquePath(paths, resolved)
+		}
+	}
+	return paths, nil
+}
+
+func appendUniquePath(paths []string, candidate string) []string {
+	for _, existing := range paths {
+		if pathsEqual(existing, candidate) {
+			return paths
+		}
+	}
+	return append(paths, filepath.Clean(candidate))
+}
+
+func pathsEqual(left, right string) bool {
+	left = filepath.Clean(left)
+	right = filepath.Clean(right)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(left, right)
+	}
+	return left == right
+}
+
 // isAgentDataComponent 判断路径组件是否属于 Agent 系统数据。
 func isAgentDataComponent(name string) bool {
 	// 敏感目录
 	switch name {
-	case ".git", ".ssh", ".gnupg", ".aws", ".azure", ".kube", "data":
+	case ".ssh", ".gnupg", ".aws", ".azure", ".kube":
 		return true
 	}
 
@@ -113,15 +184,14 @@ func isAgentDataComponent(name string) bool {
 	// 凭据/密钥文件
 	switch name {
 	case ".npmrc", ".pypirc", ".netrc", "credentials", "credentials.json",
-		"id_rsa", "id_dsa", "id_ecdsa", "id_ed25519":
+		".git-credentials", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519":
 		return true
 	}
 
-	// 数据库和密钥文件后缀
+	// 密钥文件后缀。数据库由 isConfiguredAgentDatabasePath 精确识别，
+	// 不应误伤普通项目自己的 .db/.sqlite 文件。
 	for _, suffix := range []string{
-		".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite-wal", ".sqlite-shm",
-		".sqlite3", ".sqlite3-wal", ".sqlite3-shm", ".pem", ".key", ".p12",
-		".pfx", ".jks", ".keystore", ".kdbx",
+		".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx",
 	} {
 		if strings.HasSuffix(name, suffix) {
 			return true

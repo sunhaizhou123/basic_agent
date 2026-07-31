@@ -64,7 +64,12 @@ func DeleteUserTool(ctx context.Context, p DeleteUserParams) (string, error) {
 		query string
 	}{
 		{"threads", "对话线程", "DELETE FROM threads WHERE user_id = ?"},
-		{"memories", "长期记忆", "DELETE FROM memories WHERE user_id = ?"},
+		{"memory_audit_events", "记忆审计事件", "DELETE FROM memory_audit_events WHERE user_id = ?"},
+		{"memory_jobs", "记忆后台任务", "DELETE FROM memory_jobs WHERE user_id = ?"},
+		{"memory_candidates", "记忆候选", "DELETE FROM memory_candidates WHERE user_id = ?"},
+		{"memory_sessions", "记忆会话状态", "DELETE FROM memory_sessions WHERE user_id = ?"},
+		{"memory_settings", "记忆设置", "DELETE FROM memory_settings WHERE user_id = ?"},
+		{"long_term_memories", "长期记忆", "DELETE FROM long_term_memories WHERE user_id = ?"},
 		{"sessions", "登录会话", "DELETE FROM sessions WHERE user_id = ?"},
 		{"tasks", "追踪任务", "DELETE FROM tasks WHERE user_id = ?"},
 		{"cron_jobs", "定时任务", "DELETE FROM cron_jobs WHERE user_id = ?"},

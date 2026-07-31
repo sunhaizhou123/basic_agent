@@ -34,9 +34,10 @@ func (h *TaskHandler) CreateTask(c *gin.Context) {
 	ac := c.MustGet("auth_context").(*auth.AuthContext)
 
 	var req struct {
-		Subject     string `json:"subject" binding:"required"`
-		Description string `json:"description"`
-		ActiveForm  string `json:"active_form"`
+		Subject     string         `json:"subject" binding:"required"`
+		Description string         `json:"description"`
+		ActiveForm  string         `json:"active_form"`
+		Metadata    map[string]any `json:"metadata"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -47,6 +48,7 @@ func (h *TaskHandler) CreateTask(c *gin.Context) {
 		Description: req.Description,
 		ActiveForm:  req.ActiveForm,
 		Status:      "pending",
+		Metadata:    req.Metadata,
 		UserID:      ac.UserID, // 从 AuthContext 设置 owner
 	}
 	if err := h.store.Create(c.Request.Context(), t); err != nil {

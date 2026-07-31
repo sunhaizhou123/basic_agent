@@ -49,11 +49,19 @@ func AuthMiddleware(store SessionStore, userStore UserStore) gin.HandlerFunc {
 			return
 		}
 
+		// 滑动续期：刷新 Cookie maxAge，与服务端续期同步
+		c.SetSameSite(http.SameSiteLaxMode)
+		c.SetCookie("session_id", token, 3600, "/", "", c.Request.TLS != nil, true)
+
 		ac := &AuthContext{
+			TenantID:  user.TenantID,
 			UserID:    user.ID,
 			UserName:  user.Name,
 			Role:      user.Role,
 			SessionID: sess.ID,
+		}
+		if ac.TenantID == "" {
+			ac.TenantID = "default"
 		}
 		ctx := WithAuthContext(c.Request.Context(), ac)
 		c.Request = c.Request.WithContext(ctx)

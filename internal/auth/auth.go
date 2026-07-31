@@ -8,6 +8,7 @@ const authContextKey contextKey = "auth_context"
 
 // AuthContext 沿调用链透传，对 LLM 隐藏，对工具与节点可见
 type AuthContext struct {
+	TenantID  string
 	UserID    string
 	UserName  string
 	Role      string

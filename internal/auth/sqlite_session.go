@@ -68,6 +68,10 @@ func (s *SQLiteSessionStore) Get(ctx context.Context, sessionID string) (*Sessio
 		_, _ = s.db.ExecContext(ctx, "DELETE FROM sessions WHERE id = ?", sessionID)
 		return nil, ErrSessionInvalid
 	}
+	// 滑动续期：每次有效访问都延长过期时间
+	newExpiresAt := time.Now().Unix() + s.ttl
+	_, _ = s.db.ExecContext(ctx, "UPDATE sessions SET expires_at = ? WHERE id = ?", newExpiresAt, sessionID)
+	sess.ExpiresAt = newExpiresAt
 	return &sess, nil
 }
 

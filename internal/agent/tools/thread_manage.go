@@ -55,17 +55,20 @@ func ListThreadsTool(ctx context.Context, p ListThreadsParams) (string, error) {
 		ID        string `json:"id"`
 		Title     string `json:"title"`
 		Pinned    bool   `json:"pinned"`
-		CreatedAt int64  `json:"created_at"`
-		UpdatedAt int64  `json:"updated_at"`
+		CreatedAt string `json:"created_at"`
+		UpdatedAt string `json:"updated_at"`
 	}
 	var threads []threadInfo
 	for rows.Next() {
 		var t threadInfo
 		var pinned int
-		if err := rows.Scan(&t.ID, &t.Title, &pinned, &t.CreatedAt, &t.UpdatedAt); err != nil {
+		var createdAt, updatedAt int64
+		if err := rows.Scan(&t.ID, &t.Title, &pinned, &createdAt, &updatedAt); err != nil {
 			return "", fmt.Errorf("读取线程失败: %w", err)
 		}
 		t.Pinned = pinned == 1
+		t.CreatedAt = formatTime(createdAt)
+		t.UpdatedAt = formatTime(updatedAt)
 		threads = append(threads, t)
 	}
 	if len(threads) == 0 {

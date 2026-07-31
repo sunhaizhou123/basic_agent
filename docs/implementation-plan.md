@@ -1,58 +1,234 @@
-# 增量实施计划
+# 完成态实施计划
 
-状态只使用：`未开始`、`进行中`、`已实现未验证`、`已验证`、`无法验证`。
+## 1. 需求与架构
 
-| 步骤 | 需求 ID | 修改文件 | 前置依赖 | 测试 | 验收标准 | 状态 |
-|---|---|---|---|---|---|---|
-| 1. 建立真实需求与审计基线 | 全部 | `docs/requirements-*.md`, `docs/current-state-audit.md` | WPS 正文、CLAUDE.md | `go build/test/vet` 基线 | 不再使用虚假“全通过”状态 | 已验证 |
-| 2. 参考项目洁净室研究 | ARCH-* | `docs/reference-projects.md` | 两参考仓库只读 | 最终检查参考仓库 Git 状态 | 只有设计结论，无复制/写入 | 进行中 |
-| 3. 对话 owner 存储级隔离 | ISOLATION-001, SEC-SESSION-OWNER-001, MEMORY-001/007 | `internal/memory/*checkpoint*`, `internal/handler/chat.go`, `internal/store/sqlite.go` | AuthContext | InMemory/SQLite owner tests；Handler cross-user test | A 无法 load/save/delete B 的 thread；State 完整持久化 | 未开始 |
-| 4. 修复 HITL 一次性审批 | HITL-002/003/004/006, SEC-APPROVAL-001 | `internal/hitl/*`, `internal/handler/hitl.go`, `internal/agent/executor.go` | owner-scoped thread | approve/reject/replay/expiry/admin-approver tests | approve 一次；reject 零次；按原调用者身份恢复 | 未开始 |
-| 5. Registry 与 Executor 分离 | TOOL-001/002, REGISTRY-001/002, ARCH-EXECUTOR-001 | `internal/agent/registry.go`, `internal/agent/executor.go`, `internal/agent/result_budget.go` | HITL decision context | duplicate/unknown/schema/ACL/policy/permission/result/audit tests | 所有注册 Tool 经固定流水线，默认 fail closed | 未开始 |
-| 6. Provider Adapter 与 Fake | ARCH-PROVIDER-001, TEST-PROVIDER-001 | `internal/modelprovider/*`, `cmd/server/main.go` | Eino model interface | Fake sequence/provider error tests | Runtime 不 import OpenAI SDK；测试无 API Key | 未开始 |
-| 7. Agent Loop 端到端测试 | REACT-001/002/003, TEST-E2E-001 | `internal/agent/runtime_test.go` | Executor + Fake Provider | Tool Call→Result→next model→final | 第二次模型输入含正确 ToolCallID；MaxIterations 停止 | 未开始 |
-| 8. 收敛 supervisor/子 Agent | SUPERVISOR-001/002, SEC-SUBAGENT-001 | `cmd/server/main.go`, `internal/agent/supervisor.go`, `internal/skill/registry.go` | Executor adapters | tool subset/no recursion tests | 3 个子 Agent，深度 1，权限不扩大 | 未开始 |
-| 9. Context/Compaction 修复 | CTX-001..007 | `internal/ctxmgr/*` | Fake Provider | system budget、pair、summary、invalid limits | 最终输入不超预算；固定上下文超限显式报错 | 未开始 |
-| 10. Memory 完整性与并发 | MEMORY-001..007 | `internal/memory/*`, memory tools | owner store | copy/isolation/cross-session/concurrency | owner 隔离，InMemory/SQLite 行为一致 | 未开始 |
-| 11. Tool 安全加固 | SEC-PATH-001, SEC-TIMEOUT-001 | `internal/agent/tools/safe_path.go`, file/web/shell tools | Executor | traversal/symlink/timeout/cancel/SSRF tests | 默认工作区边界；超时取消标准化；私网 URL 拒绝 | 未开始 |
-| 12. 身份/API/前端加固 | ROLE-001, WEB-IDENTITY-001, WEB-HITL-001 | `internal/auth/*`, `internal/handler/*`, `web/*`, config | 核心链稳定 | role whitelist、cookie/CORS、password storage、XSS tests/manual | 角色 fail closed；前端不持久化密码；演示可用 | 未开始 |
-| 13. MCP 与外部信任复核 | SEC-MCP-001 | `internal/mcp/*`, MCP Tool adapters | Executor | MCP ACL/metadata test | 无 raw call 旁路，输出标记 untrusted | 未开始 |
-| 14. 全量验证与竞态检查 | 全部 | 全项目 | 以上步骤 | fmt/build/vet/test/race | 全命令真实通过或如实记录环境限制 | 未开始 |
-| 15. README 与验收报告 | DOC-ACCEPTANCE-001 | `README.md`, `CLAUDE.md`, `docs/acceptance-report.md` | 最终验证结果 | 命令和报告交叉核对 | 每项需求有实现、测试、命令和真实状态 | 未开始 |
+交付：
 
-## 每步执行规则
+- WPS 五模块需求分析；
+- 需求矩阵；
+- 目标架构；
+- 三框架对比；
+- 完成定义。
+
+验收：
+
+- 所有需求 ID 可追溯到设计和实现；
+- 文档不引入 WPS 正文之外的评分或提交规则。
+
+## 2. 身份与 owner
+
+交付：
+
+- User、Role、bcrypt；
+- SessionStore InMemory/SQLite；
+- AuthMiddleware；
+- owner-scoped Thread/Checkpoint/Memory；
+- Session 安全 Cookie；
+- API/模型/日志脱敏。
+
+验收：
+
+- 非法 Session 401；
+-未知角色 deny；
+-跨用户读写删除拒绝；
+-全链路无 bearer。
+
+## 3. ToolRegistry 与 ToolExecutor
+
+交付：
+
+- ToolInfo、Schema、ToolMeta；
+- 重名和完整性校验；
+- Executor 固定流水线；
+- ToolResult；
+- timeout/cancel；
+- output budget；
+- AuditSink；
+- ApprovalMode：`plan`、`accept_edits`、`auto`，并支持子 Agent 继承或独立配置。
+
+验收：
+
+- lookup/schema/ACL/permission/approval 每阶段短路；
+- raw Tool 调用次数准确；
+-所有 Tool 类型无旁路。
+
+## 4. HITL
+
+交付：
+
+- InterruptPayload；
+- ApprovalStore；
+- CheckpointStore；
+- interrupt/resume；
+- approve/reject；
+- replay/expiry/mismatch 防护；
+- OriginalCaller 恢复；
+- 安全 DTO；
+- ApprovalMode 持久化并跨 interrupt/resume 恢复。
+
+验收：
+
+- approve=1；
+- reject=0；
+- replay=0；
+-第二危险 Tool 再中断；
+-审批者不提升调用者权限。
+
+## 5. Provider 与 ReAct
+
+交付：
+
+- OpenAI-compatible Provider；
+- Eino Adapter；
+- scripted Fake；
+- ReAct；
+- MaxIterations；
+- stream/error/cancel。
+
+验收：
+
+- ToolCall → ToolResult → next model → final；
+- ToolCallID 匹配；
+-超限稳定终止；
+- 演示无需真实 API Key。
+
+## 6. Supervisor
+
+交付：
 
 ```text
-确认需求
-  -> 阅读相关现有实现与调用点
-  -> 先补失败测试
-  -> 最小实现
-  -> gofmt
-  -> 模块测试
-  -> go build ./...
-  -> go test ./...
-  -> 更新矩阵和计划状态
+explorer_agent
+research_agent
+implementation_agent
 ```
 
-## 重大重构说明
+验收：
 
-### Tool Registry / Executor
+- 基础子 Agent 数量为 3；
+- 每个子 Agent 使用 ReAct；
+-child tools 是 parent allow set 子集；
+-无递归；
+-cancel/deadline/identity/approval 传播。
 
-- 重构原因：当前 Registry 在注册时构造 ACL/HITL/Budget 包装，既负责发现又负责执行；空 `ToolMeta` 绕过 HITL，重名静默覆盖。
-- 涉及需求：`TOOL-002`、`REGISTRY-001`、`ARCH-EXECUTOR-001`、`SEC-FAIL-CLOSED-001`。
-- 保留兼容：继续使用 Eino `InvokableTool` 和 ADK，不创建另一套 Runtime；通过 Executor adapter 向模型暴露同样的 ToolInfo。
-- 验证：未知/重名/Schema/ACL/Permission/Approval/timeout/result/audit 测试。
+## 7. Context
 
-### owner-scoped CheckpointStore
+交付：
 
-- 重构原因：`Load(threadID)` 无法在存储层证明 owner，`chat.Send` 可直接加载客户端提供的他人 thread。
-- 涉及需求：`ISOLATION-001`、`MEMORY-001/007`、`SEC-SESSION-OWNER-001`。
-- 保留兼容：仍使用 `memory.CheckpointStore` 和 threads 表；接口增加显式 owner，并兼容读取旧消息 JSON 后升级保存。
-- 验证：跨用户 load/save/delete、SQLite 完整 State、Handler 403。
+- TokenCounter；
+-消息数裁剪；
+-Token 裁剪；
+-Tool 配对；
+-LLM 摘要；
+-final token validation；
+-untrusted data boundary。
 
-### HITL capability
+验收：
 
-- 重构原因：当前 approve/reject 都设置布尔 bypass；拒绝可能执行，批准可放行后续 Tool，管理员审批还会提升执行身份。
-- 涉及需求：`HITL-003/006`、`SEC-APPROVAL-001`。
-- 保留兼容：继续使用 Eino `compose.Interrupt` / `ResumeWithParams`；只替换恢复上下文的授权表达。
-- 验证：批准一次、拒绝零次、重放拒绝、第二个危险 Tool 再中断、按原角色恢复。
+-system 保留；
+-Tool 组完整；
+-final tokens 合规；
+-长对话持续运行。
+
+## 8. Memory
+
+交付：
+
+- CheckpointStore；
+-长期记忆 Service/Repository；
+-Checkpoint InMemory/SQLite 与长期记忆 SQLite Repository；
+-owner/thread 和 tenant/user/scope namespace；
+-跨会话偏好；
+-并发控制。
+
+验收：
+
+-两后端 contract；
+-State roundtrip；
+-跨用户隔离；
+-会话 A 写、B 读。
+
+## 9. Web
+
+交付：
+
+-登录和用户角色；
+-Chat/Thread；
+-HITL；
+-Memory；
+-Task/Background；
+-安全 Cookie/CORS/CSP/Markdown；
+-thread/run SSE 隔离。
+
+验收：
+
+-五模块现场演示；
+-并发流无串扰；
+-切换 thread 无错投；
+-DOM 无 bearer。
+
+## 10. Tool 与外部安全
+
+交付：
+
+-默认 workspace；
+-resolved path 校验；
+-原子写入和批量一致性；
+-Shell 按 ApprovalMode 执行且始终受 ACL 约束；
+-WebFetch SSRF/redirect/size/cancel；
+-MCP Executor Adapter；
+-脱敏 Audit。
+
+验收：
+
+-traversal/symlink/junction 拒绝；
+-私网/metadata 拒绝；
+-超时和取消生效；
+-外部内容不升权。
+
+## 11. SQLite
+
+交付：
+
+- 启动时 `CREATE TABLE IF NOT EXISTS` 建表；
+- `migrateApprovalsTable()` 兼容旧 approvals 主键；
+- 使用 `schema_migrations` 管理版本化 Migration，并验证重复执行幂等；
+-外键和索引；
+-数据库生成 ID；
+-Approval 条件更新；
+-多表事务。
+
+验收：
+
+-启动建表可重复执行；
+-approvals 兼容迁移后数据完整；
+-owner/State roundtrip；
+-服务重启后继续写入。
+
+## 12. 最终验证
+
+```powershell
+gofmt -w <changed-go-files>
+go build ./...
+git diff --check
+```
+
+现场演示：
+
+1. 权限差异；
+2. HITL；
+3. 3 Agent 路由；
+4. 长对话；
+5. 跨会话 Memory；
+6. SQLite 恢复。
+
+## 13. 完成定义
+
+```text
+WPS Requirements
+  + Production Wiring
+  + Positive Tests
+  + Negative/Security Tests
+  + Automated Commands
+  + Live Demonstration
+  = Accepted
+```

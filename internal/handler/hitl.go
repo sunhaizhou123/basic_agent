@@ -120,6 +120,10 @@ type rejectRequest struct {
 	Reason string `json:"reason"`
 }
 
+type suggestRequest struct {
+	Reason string `json:"reason"`
+}
+
 // Reject 拒绝——更新状态，恢复执行让 Agent 收到拒绝信息
 // 隔离：只有发起者（或 admin）才能拒绝
 func (h *HITLHandler) Reject(c *gin.Context) {
@@ -159,20 +163,69 @@ func (h *HITLHandler) Reject(c *gin.Context) {
 	h.resumeDecision(c, rejected, nil, false, req.Reason)
 }
 
+// Suggest records a soft rejection with user feedback. The agent will see the
+// feedback and can re-plan with adjusted parameters.
+func (h *HITLHandler) Suggest(c *gin.Context) {
+	approvalID := c.Param("runId")
+	payload, err := h.approvalStore.LoadPayloadIndexed(c.Request.Context(), approvalID)
+	if err != nil {
+		writeApprovalError(c, err)
+		return
+	}
+	if payload == nil {
+		writeApprovalError(c, hitl.ErrApprovalNotFound)
+		return
+	}
+
+	ac, ok := authenticatedCaller(c)
+	if !ok {
+		return
+	}
+	if !canDecide(ac, payload) {
+		c.JSON(http.StatusForbidden, gin.H{"error": "无权审批其他用户的请求"})
+		return
+	}
+
+	var req suggestRequest
+	_ = c.ShouldBindJSON(&req)
+	if req.Reason == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "建议内容不能为空"})
+		return
+	}
+	suggested, err := h.approvalStore.Suggest(c.Request.Context(), hitl.ApprovalDecision{
+		ApprovalID:      approvalID,
+		ExpectedOwnerID: payload.EffectiveOwnerID(),
+		Decider:         callerIdentity(ac),
+		Reason:          req.Reason,
+	})
+	if err != nil {
+		writeApprovalError(c, err)
+		return
+	}
+
+	h.resumeDecision(c, suggested, nil, false, req.Reason, "approval_suggested")
+}
+
 func (h *HITLHandler) resumeDecision(
 	c *gin.Context,
 	payload *hitl.InterruptPayload,
 	capability *hitl.ApprovalCapability,
 	approved bool,
 	reason string,
+	overrideCode ...string,
 ) {
+	code := decisionCode(approved)
+	if len(overrideCode) > 0 && overrideCode[0] != "" {
+		code = overrideCode[0]
+	}
+
 	c.Header("Content-Type", "text/event-stream")
 	c.Header("Cache-Control", "no-cache")
 	c.Header("Connection", "keep-alive")
 	c.Header("X-Accel-Buffering", "no")
 	c.Writer.Flush()
 
-	ctx, err := buildApprovalResumeContext(c.Request.Context(), payload, capability, approved)
+	ctx, err := buildApprovalResumeContext(c.Request.Context(), payload, capability, approved, code, reason)
 	if err != nil {
 		sseWrite(c, "error", map[string]string{"code": "invalid_original_identity"})
 		sseWrite(c, "done", map[string]string{})
@@ -183,12 +236,17 @@ func (h *HITLHandler) resumeDecision(
 		ctx = mcp.WithClient(ctx, h.mcpClient)
 	}
 
+	// 注入计划执行进度回调，供 plan_execute 实时推送 SSE 事件
+	ctx = agent.WithPlanProgressCallback(ctx, func(event string, data map[string]any) {
+		sseWrite(c, event, data)
+	})
+
 	if h.runner == nil || h.einoStore == nil {
 		if !approved {
 			sseWrite(c, "tool_result", map[string]any{
 				"tool_name": payload.ToolName,
 				"error": map[string]string{
-					"code":    "approval_rejected",
+					"code":    code,
 					"message": reason,
 				},
 			})
@@ -202,7 +260,7 @@ func (h *HITLHandler) resumeDecision(
 			payload.InterruptID: hitl.ApprovalResumeData{
 				Approved: approved,
 				Reason:   reason,
-				Code:     decisionCode(approved),
+				Code:     code,
 			},
 		},
 	})
@@ -244,6 +302,8 @@ func buildApprovalResumeContext(
 	payload *hitl.InterruptPayload,
 	capability *hitl.ApprovalCapability,
 	approved bool,
+	code string,
+	reason string,
 ) (context.Context, error) {
 	if payload == nil {
 		return nil, errors.New("approval payload is required")
@@ -275,6 +335,8 @@ func buildApprovalResumeContext(
 	}
 	if approved {
 		ctx = hitl.WithApprovalCapability(ctx, capability)
+	} else if code == "approval_suggested" {
+		ctx = hitl.WithApprovalSuggestion(ctx, payload, reason)
 	} else {
 		ctx = hitl.WithApprovalRejection(ctx, payload)
 	}
@@ -530,10 +592,11 @@ func (h *HITLHandler) streamResumeOutput(
 						Role:      identity.Role,
 						SessionID: identity.SessionID,
 					},
-					ThreadID:    parentApproval.ThreadID,
-					InterruptID: interruptCtx.ID,
-					ToolCallID:  request.ToolCallID,
-					Question:    request.Description,
+					ThreadID:     parentApproval.ThreadID,
+					InterruptID:  interruptCtx.ID,
+					ToolCallID:   request.ToolCallID,
+					Question:     request.Description,
+					Presentation: request.Presentation,
 					ToolName:     request.ToolName,
 					ToolArgs:     request.ToolArgs,
 					Status:       hitl.ApprovalStatusPending,
@@ -553,6 +616,7 @@ func (h *HITLHandler) streamResumeOutput(
 					"approval_id":       request.ApprovalID,
 					"checkpoint_run_id": runIDFromCtx,
 					"description":       request.Description,
+					"presentation":      request.Presentation,
 					"tool_name":         request.ToolName,
 				})
 			}

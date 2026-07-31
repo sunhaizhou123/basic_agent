@@ -8,6 +8,26 @@ import (
 	"time"
 )
 
+type executionScopeContextKey struct{}
+
+type ExecutionScope struct {
+	ThreadID  string
+	ProjectID string
+	AgentID   string
+}
+
+func WithExecutionScope(ctx context.Context, scope ExecutionScope) context.Context {
+	return context.WithValue(ctx, executionScopeContextKey{}, scope)
+}
+
+func ExecutionScopeFromContext(ctx context.Context) (ExecutionScope, bool) {
+	if ctx == nil {
+		return ExecutionScope{}, false
+	}
+	scope, ok := ctx.Value(executionScopeContextKey{}).(ExecutionScope)
+	return scope, ok && scope.ThreadID != ""
+}
+
 // Task 任务项
 type Task struct {
 	ID          string         `json:"id"`
@@ -40,9 +60,10 @@ type TaskStore interface {
 
 // InMemoryTaskStore 内存版任务存储
 type InMemoryTaskStore struct {
-	mu    sync.RWMutex
-	tasks map[string]*Task // key: taskID
-	seq   atomic.Int64
+	mu          sync.RWMutex
+	tasks       map[string]*Task // key: taskID
+	seq         atomic.Int64
+	onCompleted func(context.Context, *Task)
 }
 
 // NewInMemoryTaskStore 创建内存版任务存储
@@ -50,6 +71,12 @@ func NewInMemoryTaskStore() *InMemoryTaskStore {
 	return &InMemoryTaskStore{
 		tasks: make(map[string]*Task),
 	}
+}
+
+func (s *InMemoryTaskStore) SetCompletionHook(hook func(context.Context, *Task)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onCompleted = hook
 }
 
 func (s *InMemoryTaskStore) Create(_ context.Context, task *Task) error {
@@ -91,14 +118,22 @@ func (s *InMemoryTaskStore) List(_ context.Context, userID string) []*Task {
 	return result
 }
 
-func (s *InMemoryTaskStore) Update(_ context.Context, task *Task) error {
+func (s *InMemoryTaskStore) Update(ctx context.Context, task *Task) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.tasks[task.ID]; !ok {
+	previous, ok := s.tasks[task.ID]
+	if !ok {
+		s.mu.Unlock()
 		return fmt.Errorf("任务 %s 不存在", task.ID)
 	}
 	task.UpdatedAt = time.Now().Unix()
 	s.tasks[task.ID] = task
+	hook := s.onCompleted
+	shouldNotify := previous.Status != "completed" && task.Status == "completed"
+	copy := *task
+	s.mu.Unlock()
+	if shouldNotify && hook != nil {
+		go hook(context.WithoutCancel(ctx), &copy)
+	}
 	return nil
 }
 

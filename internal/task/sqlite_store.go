@@ -11,13 +11,18 @@ import (
 
 // SQLiteTaskStore implements TaskStore with SQLite persistence.
 type SQLiteTaskStore struct {
-	db  *sql.DB
-	seq atomic.Int64
+	db          *sql.DB
+	seq         atomic.Int64
+	onCompleted func(context.Context, *Task)
 }
 
 // NewSQLiteTaskStore creates a SQLite-backed task store.
 func NewSQLiteTaskStore(db *sql.DB) *SQLiteTaskStore {
 	return &SQLiteTaskStore{db: db}
+}
+
+func (s *SQLiteTaskStore) SetCompletionHook(hook func(context.Context, *Task)) {
+	s.onCompleted = hook
 }
 
 func (s *SQLiteTaskStore) Create(ctx context.Context, task *Task) error {
@@ -102,6 +107,13 @@ func (s *SQLiteTaskStore) List(ctx context.Context, userID string) []*Task {
 }
 
 func (s *SQLiteTaskStore) Update(ctx context.Context, task *Task) error {
+	var previousStatus string
+	if err := s.db.QueryRowContext(ctx, "SELECT status FROM tasks WHERE id = ?", task.ID).Scan(&previousStatus); err != nil {
+		if err == sql.ErrNoRows {
+			return fmt.Errorf("任务 %s 不存在", task.ID)
+		}
+		return fmt.Errorf("query task status: %w", err)
+	}
 	now := time.Now().Unix()
 	task.UpdatedAt = now
 	metadataJSON, err := json.Marshal(task.Metadata)
@@ -131,7 +143,23 @@ func (s *SQLiteTaskStore) Update(ctx context.Context, task *Task) error {
 	if affected == 0 {
 		return fmt.Errorf("任务 %s 不存在", task.ID)
 	}
+	if previousStatus != "completed" && task.Status == "completed" && s.onCompleted != nil {
+		copy := *task
+		copy.Metadata = cloneMetadata(task.Metadata)
+		go s.onCompleted(context.WithoutCancel(ctx), &copy)
+	}
 	return nil
+}
+
+func cloneMetadata(input map[string]any) map[string]any {
+	if input == nil {
+		return nil
+	}
+	output := make(map[string]any, len(input))
+	for key, value := range input {
+		output[key] = value
+	}
+	return output
 }
 
 func (s *SQLiteTaskStore) Delete(ctx context.Context, taskID string) error {

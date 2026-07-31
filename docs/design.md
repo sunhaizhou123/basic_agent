@@ -1,493 +1,452 @@
-# 奶包 Agent 基础框架 — 详细设计文档
+# 奶包 Agent 基础框架详细设计
 
-## 框架对比分析（模块 03/04 要求）
+## 1. 目标
 
-| 维度 | LangGraph (Python) | LangGraph4j (Java) | Eino (Go) |
-|------|-------------------|--------------------|-----------|
-| 语言 | Python | Java | Go |
-| 维护方 | LangChain (OSS) | bsorrentino (社区) | 字节跳动/CloudWeGo |
-| 编排模型 | 状态图 (Pregel/Beam) | LangGraph Java 移植 | Graph/Chain/Workflow + ADK |
-| ReAct 支持 | 内置 | 需自建 | `adk.ChatModelAgent` 内置 |
-| 多 Agent | 原生支持 | 基本支持 | AgentTool / DeepAgent / Supervisor |
-| 中断恢复 | interrupt/resume + Checkpoint | interrupt/resume + Checkpoint | `compose.Interrupt` + `CheckPointStore` |
-| 强类型 | 无 (Python 动态) | 有 (Java 泛型) | 有 (Go 泛型) |
-| 成熟度 | v1.2.9 生产级 | v1.8.20 未稳定 | v0.9.12 未到 1.0 |
-| 适用场景 | 快速原型/数据科学 | 企业级 Java 栈 | 高并发/微服务/云原生 |
+使用一套 Go Web 应用交付 WPS 五个基础模块：
 
-**选择 Eino 的理由**：Go 强类型+泛型编译期捕获错误；CloudWeGo 生态天然适合微服务；ADK 内置 ReAct/interrupt/AgentTool；goroutine 适合多用户并发。
+- 身份与权限；
+- HITL；
+- Tool/ReAct/Supervisor；
+- Context；
+- Memory。
 
----
+设计原则：
 
-## 项目目录结构
+- 单一 Runtime、Registry、Executor；
+- 身份和授权不依赖 Prompt；
+- Tool 定义与执行分离；
+- Approval 精确绑定一次操作；
+- Context、短期 Checkpoint、长期 Memory 分层；
+- Provider 与 Fake 可替换；
+- 外部内容默认不可信。
 
-```
-basic_agent/
-├── CLAUDE.md
-├── docs/design.md                 # 本文件
-├── go.mod / go.sum
-├── cmd/server/main.go             # 入口
-├── internal/
-│   ├── auth/                      # 模块 01：认证权限
-│   │   ├── auth.go                #   AuthContext 定义、上下文传递
-│   │   ├── session.go             #   SessionStore 接口 + InMemorySessionStore
-│   │   ├── rbac.go                #   角色/权限模型
-│   │   └── middleware.go          #   Gin 中间件 + ACL 拦截
-│   ├── hitl/                      # 模块 02：人机协同
-│   │   ├── checkpoint.go          #   CheckpointStore 接口 + InMemoryCheckpointStore
-│   │   ├── interrupt.go           #   中断/恢复逻辑封装
-│   │   └── handler.go             #   Web API
-│   ├── agent/                     # 模块 03：多 Agent 与工具
-│   │   ├── tool.go                #   ToolRegistry
-│   │   ├── react.go               #   ReActAgent
-│   │   ├── supervisor.go          #   SupervisorAgent
-│   │   └── tools/                 #   内置工具 (weather/calculator/grep)
-│   ├── ctxmgr/                    # 模块 04：上下文管理
-│   │   ├── window.go              #   滑动窗口裁剪
-│   │   ├── token_counter.go       #   TokenCounter 接口与实现
-│   │   └── summarizer.go          #   LLM 摘要压缩
-│   ├── memory/                    # 模块 05：记忆管理
-│   │   ├── checkpoint_store.go    #   短期记忆接口
-│   │   ├── memory_store.go        #   长期记忆接口
-│   │   ├── inmemory_checkpoint.go #   内存版短期实现
-│   │   └── inmemory_memory.go     #   内存版长期实现
-│   ├── handler/                   # Web API 层
-│   │   ├── chat.go / auth.go / hitl.go
-│   └── config/config.go
-├── web/                           # 前端 (React/Vue + TS)
-│   └── src/pages/{Login,Chat,Approval,Admin}.tsx
-```
+## 2. 技术选择
 
----
+| 范围 | 选择 |
+|---|---|
+| 语言 | Go 1.25 |
+| Agent | Eino ADK 0.9.12 |
+| HTTP | Gin |
+| 数据库 | SQLite |
+| 模型 | OpenAI-compatible Provider |
+| 前端 | 原生 HTML/CSS/JavaScript |
+| 流式 | SSE |
 
-## 模块 01：登录用户权限管理
+三框架选型见 `framework-comparison.md`。
 
-### AuthContext — 身份上下文透传
+## 3. Composition Root
 
-```go
-package auth
+`cmd/server/main.go` 依次：
 
-import "context"
+1. 加载配置；
+2. 打开数据库，启动时建表并执行 approvals 表兼容迁移；
+3. 构造 Provider 和 Eino Adapter；
+4. 构造 Store、TokenCounter、Summarizer 和 AuditSink；
+5. 注册 Tool；
+6. 构造 Executor；
+7. 构造 6 个专业子 Agent；
+8. 构造 Supervisor 和 Runner；
+9. 构造 Handler、Router 和 Web。
 
-type contextKey string
-const authContextKey contextKey = "auth_context"
+业务包不创建第二套生产 Runtime。
 
-// AuthContext 沿调用链透传，对 LLM 隐藏，对工具与节点可见
-type AuthContext struct {
-    UserID    string
-    UserName  string
-    Role      string
-    SessionID string
-}
+## 4. 身份与权限
 
-func WithAuthContext(ctx context.Context, ac *AuthContext) context.Context {
-    return context.WithValue(ctx, authContextKey, ac)
-}
+### User
 
-func GetAuthContext(ctx context.Context) *AuthContext {
-    ac, _ := ctx.Value(authContextKey).(*AuthContext)
-    return ac
-}
+```text
+ID
+Name
+PasswordHash
+Role
 ```
 
-### SessionStore 接口（必交付项）
+密码使用 bcrypt，JSON 不序列化密码字段。
 
-```go
-package auth
+### Role
 
-import "context"
-
-// SessionStore 会话存储抽象接口
-type SessionStore interface {
-    Create(ctx context.Context, userID string) (*Session, error)
-    Get(ctx context.Context, sessionID string) (*Session, error)
-    Delete(ctx context.Context, sessionID string) error
-}
-
-type Session struct {
-    ID        string
-    UserID    string
-    CreatedAt int64
-    ExpiresAt int64
-}
-
-// InMemorySessionStore 内存版默认实现
-type InMemorySessionStore struct { /* sync.Map */ }
+```text
+admin
+visitor
 ```
 
-### RBAC 模型
+角色集合显式定义，未知角色在写入和授权阶段拒绝。
 
-```go
-package auth
+### Session
 
-// 至少两种角色：admin（全部工具）、visitor（部分工具）
-var RolePermissions = map[string][]string{
-    "admin":   {"*"},
-    "visitor": {"get_weather", "calculator", "grep"},
-}
-
-func HasPermission(role, toolName string) bool { /* ... */ }
+```text
+ID
+UserID
+CreatedAt
+ExpiresAt
 ```
 
-### 框架统一拦截（核心要求）
+SessionStore 提供 InMemory 和 SQLite 实现，并使用一致的 TTL、续期、删除和并发语义。
 
-利用 Eino `compose.Graph` 在 ToolsNode 前插入 ACL Lambda 节点，或在工具执行回调中统一拦截：
+### AuthContext
 
-```go
-package auth
-
-// ACLInterceptor 框架统一拦截——集中在校验逻辑，新增工具无需手写校验
-func ACLInterceptor(ctx context.Context, toolName string) error {
-    ac := GetAuthContext(ctx)
-    if ac == nil {
-        return ErrUnauthorized
-    }
-    if !HasPermission(ac.Role, toolName) {
-        return &PermissionDeniedError{
-            Tool: toolName,
-            Role: ac.Role,
-            Msg:  "您没有权限调用工具 " + toolName,
-        }
-    }
-    return nil
-}
+```text
+UserID
+UserName
+Role
 ```
 
-### Web 演示
+SessionID 只用于认证入口，不进入后续模型上下文或业务 DTO。
 
-- 登录页：用户名/密码 → sessionId
-- 管理页：用户/角色管理（admin 可用）
-- 演示：admin vs visitor 问同一问题 → 权限不同，调用不同工具或越权被拒
+### ACL
 
----
+角色到 Tool 的权限集中配置。Executor 在 raw Tool 前统一校验，Tool 函数不判断角色。
 
-## 模块 02：人机协同
+## 5. HITL
 
-### CheckpointStore 接口（必交付项）
+### CallerIdentity
 
-```go
-package hitl
+`OriginalCaller` 和 `DecisionBy` 共用不可变身份快照：
 
-import "context"
-
-// CheckpointStore 状态持久化抽象接口
-type CheckpointStore interface {
-    Save(ctx context.Context, runID string, state []byte) error
-    Load(ctx context.Context, runID string) ([]byte, error)
-    Delete(ctx context.Context, runID string) error
-}
-
-// InMemoryCheckpointStore 内存版默认实现
-type InMemoryCheckpointStore struct { /* sync.Map */ }
+```text
+UserID
+UserName
+Role
+SessionID
 ```
 
-### interrupt/resume
+`SessionID` 只随服务端内部审批状态持久化，不进入模型上下文或对外 Approval DTO。
 
-基于 Eino 原生能力：
+### ApprovalPresentation
 
-```go
-// 中断：危险工具调用前
-err := compose.Interrupt(ctx, map[string]any{
-    "question":  "是否确认删除用户数据？",
-    "tool_name": "delete_user",
-    "tool_args": argsJSON,
-    "run_id":    runID,
-})
+审批页面使用独立的安全展示结构，不直接展示原始参数：
 
-// 恢复：传入人的决策
-iter, err := runner.ResumeWithParams(ctx, checkpointID, &adk.ResumeParams{
-    Targets: map[string]any{"approved": true},
-})
+```text
+Title
+Summary
+Items[]
+  Action
+  Target
+  Detail
+Risk
 ```
 
-### 恢复语义
+`ToolArgs` 是授权绑定的权威参数；`ApprovalPresentation` 只负责展示。
 
-**节点重跑**（非从中断行继续）。Eino checkpoint 保存 graph 状态快照，resume 从节点入口重新执行更安全。业务工具需保证幂等。
+### InterruptPayload
 
-### 批准/拒绝流程
-
-1. Agent 调用危险工具前 → `compose.Interrupt` 挂起
-2. Web 页面展示审批 payload（工具名、参数、风险描述）
-3. 人点击批准 → 实际执行工具
-4. 人点击拒绝 → 不执行，拒绝原因回灌 LLM，LLM 可选替代方案
-
----
-
-## 模块 03：多 Agent 与工具调用
-
-### Tool 抽象与 ToolRegistry
-
-```go
-package agent
-
-import (
-    "context"
-    "github.com/cloudwego/eino/components/tool"
-    "github.com/cloudwego/eino/schema"
-)
-
-type ToolResult struct {
-    Content  string         `json:"content"`
-    Error    string         `json:"error,omitempty"`
-    Metadata map[string]any `json:"metadata,omitempty"`
-}
-
-type ToolRegistry struct {
-    tools map[string]tool.InvokableTool
-}
-
-func NewToolRegistry() *ToolRegistry
-func (r *ToolRegistry) Register(t tool.InvokableTool) error
-func (r *ToolRegistry) Get(name string) (tool.InvokableTool, bool)
-func (r *ToolRegistry) List() []*schema.ToolInfo
+```text
+ApprovalID
+RunID
+OwnerID
+UserID
+OriginalCaller
+ThreadID
+InterruptID
+ToolCallID
+Question
+Presentation
+ToolName
+ToolArgs
+Status
+Reason
+DecisionBy
+CreatedAt
+ExpiresAt
+DecisionAt
+ConsumedAt
+ApprovalMode
 ```
 
-使用 `utils.InferTool` 创建工具：
+`UserID` 是旧记录兼容字段，`OwnerID` 是权威 owner。`ToolArgs` 保存规范化 JSON。内部 `capabilityHash` 不导出为载荷字段，并单独存入 SQLite 列。
 
-```go
-type WeatherParams struct {
-    City string `json:"city" jsonschema:"description=查询天气的城市"`
-}
+### 流程
 
-weatherTool, _ := utils.InferTool[WeatherParams, string](
-    "get_weather", "查询指定城市的天气",
-    func(ctx context.Context, p WeatherParams) (string, error) {
-        return fmt.Sprintf("%s: 晴, 25°C", p.City), nil
-    },
-)
+```text
+Ask
+  -> persist InterruptPayload
+  -> interrupt
+  -> display safe DTO
+  -> approve/reject
+  -> conditional update
+  -> resume original caller
+  -> rerun node
+  -> consume once
 ```
 
-### ReActAgent
+恢复语义为节点重跑。`ApprovalMode` 随 `InterruptPayload` 持久化，并在 resume 时重新注入执行上下文。
 
-```go
-func NewReActAgent(ctx context.Context, cfg *ReActAgentConfig) (*adk.Runner, error) {
-    agent, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
-        Name:          cfg.Name,
-        Description:   cfg.Description,
-        Instruction:   cfg.SystemPrompt,
-        Model:         cfg.ChatModel,
-        MaxIterations: cfg.MaxIterations, // 默认 10
-        ToolsConfig: adk.ToolsConfig{
-            ToolsNodeConfig: compose.ToolsNodeConfig{
-                Tools: cfg.Tools,
-            },
-        },
-    })
-    return adk.NewRunner(ctx, adk.RunnerConfig{Agent: agent}), nil
+### 安全不变量
+
+- 未设置显式 `ApprovalMode` 时，`HITLRequired` 始终审批；
+- approve raw=1；
+- reject raw=0；
+- replay raw=0；
+- args/owner/thread/tool 不匹配拒绝；
+- decision 过期拒绝；
+- 后续危险 Tool 重新审批；
+- API DTO 不包含 SessionID。
+
+## 6. ToolRegistry
+
+注册项：
+
+```text
+ToolInfo
+JSON Schema
+InvokableTool
+ToolMeta
+```
+
+ToolMeta：
+
+```text
+Name
+ReadOnly
+SafeWrite
+Destructive
+HITLRequired
+HITLAdminSkip
+Delegation
+```
+
+超时由 `ToolExecutionCall.Timeout` 和 Executor 默认超时统一控制；输出信任标记位于 `ToolResult.Metadata.Trusted`，二者都不是 `ToolMeta` 字段。
+
+注册时校验重名、名称、描述、Schema 和风险元数据。
+
+## 7. ToolExecutor
+
+| 阶段 | 目标 |
+|---|---|
+| lookup | 只执行已注册 Tool |
+| parse/schema | 模型 Schema 与执行校验同源 |
+| ACL | 角色到 Tool |
+| Permission | allow/ask/deny |
+| Approval | 精确一次性 capability |
+| execute | timeout/cancel |
+| budget | 控制输出体积 |
+| normalize | 稳定 ToolResult |
+| audit | 脱敏事件 |
+
+### ApprovalMode
+
+`ApprovalMode` 是请求级 Permission 策略，支持：
+
+| 模式 | Permission 语义 |
+|---|---|
+| `plan` | 只读 Tool 允许，所有修改 Tool 拒绝 |
+| `accept_edits` | 只读 Tool 允许，所有修改 Tool 进入人工审批 |
+| `auto` | Permission 阶段允许所有 Tool，不绕过此前的 Tool ACL |
+| 空值 | 使用 `ToolMeta` 驱动的默认 PermissionEvaluator |
+
+Web 将 `approval_mode` 随 Chat 请求提交，ChatHandler 注入 Go context。发生 HITL 时该值写入 `InterruptPayload`，resume 后继续生效。每个子 Agent 可配置独立模式；空值表示继承请求级模式。
+
+所有短路阶段不调用 raw Tool。
+
+## 8. ToolResult
+
+```json
+{
+  "content": "optional text",
+  "error": {
+    "code": "stable_code",
+    "message": "safe message"
+  },
+  "metadata": {
+    "tool": "calculator",
+    "phase": "execute",
+    "trusted": true
+  }
 }
 ```
 
-ReAct 循环：Reason → Act(ToolCall) → Observe(执行工具,结果回灌) → 循环，直到模型不再请求工具或达到 MaxIterations。
+ToolResult 与 ToolCallID 配对。外部内容使用 `trusted=false`。
 
-### Supervisor 多 Agent
+## 9. ReAct
 
-```go
-func NewSupervisorAgent(ctx context.Context, cfg *SupervisorConfig) (*adk.Runner, error) {
-    // 子 Agent（各自内部运行 ReAct）
-    mathAgent, _ := NewReActAgent(ctx, &ReActAgentConfig{
-        Name: "math_agent", SystemPrompt: "你是数学专家", Tools: mathTools,
-    })
-    searchAgent, _ := NewReActAgent(ctx, &ReActAgentConfig{
-        Name: "search_agent", SystemPrompt: "你是搜索专家", Tools: searchTools,
-    })
-    generalAgent, _ := NewReActAgent(ctx, &ReActAgentConfig{
-        Name: "general_agent", SystemPrompt: "你是通用助手", Tools: generalTools,
-    })
-
-    // 子 Agent 包装为工具
-    mathTool := adk.NewAgentTool(ctx, mathAgent)
-    searchTool := adk.NewAgentTool(ctx, searchAgent)
-    generalTool := adk.NewAgentTool(ctx, generalAgent)
-
-    // Supervisor 中心路由
-    supervisor, _ := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
-        Name:        "supervisor",
-        Instruction: "你是中心路由器，根据用户问题分派给合适的子 Agent",
-        Model:       cfg.ChatModel,
-        ToolsConfig: adk.ToolsConfig{
-            ToolsNodeConfig: compose.ToolsNodeConfig{
-                Tools: []tool.BaseTool{mathTool, searchTool, generalTool},
-            },
-        },
-    })
-    return adk.NewRunner(ctx, adk.RunnerConfig{Agent: supervisor}), nil
-}
+```text
+Reason
+  -> Act(ToolCall)
+  -> ToolExecutor
+  -> Observe(ToolResult)
+  -> Reason
+  -> final
 ```
 
-> Eino 官方标注 supervisor 为 "NOT RECOMMENDED"，但题目要求 supervisor 模式。此处用 AgentTool 包装实现 supervisor 语义，兼顾题目要求与 Eino 最佳实践。
+MaxIterations 配置在 10～20，超限返回稳定结果。Provider error、Tool error、cancel 和 deadline 均可诊断。
 
----
+## 10. Supervisor
 
-## 模块 04：上下文管理
-
-### 按消息数裁剪
-
-```go
-package ctxmgr
-
-// TrimByMessageCount 保留最近 N 条，system 永久保留，tool_call 与 tool 结果配对不拆散
-func TrimByMessageCount(messages []*schema.Message, maxCount int) []*schema.Message
+```text
+supervisor
+  -> explorer_agent / planner_agent / implementation_agent / test_agent / reviewer_agent / research_agent
+  -> research_agent
+  -> implementation_agent
 ```
 
-### 按 Token 数裁剪 + TokenCounter
+每个子 Agent：
 
-```go
-package ctxmgr
+- 复用 ReAct；
+- 拥有明确 Tool 子集；
+- 不递归；
+- 使用独立任务上下文；
+- 继承身份、deadline 和 Approval；
+- 经统一 Executor。
 
-// TokenCounter Token 计数接口
-type TokenCounter interface {
-    CountMessage(msg *schema.Message) (int, error)
-    CountMessages(msgs []*schema.Message) (int, error)
-}
+Skill 只描述提示和 Tool 组合，不自动生成额外基础 Agent。
 
-// EstimatingTokenCounter 字符估算实现
-type EstimatingTokenCounter struct { model string }
+## 11. Context
 
-// TrimByTokenCount 保留最近 N 个 token
-func TrimByTokenCount(messages []*schema.Message, maxTokens int, counter TokenCounter) ([]*schema.Message, error)
+### TokenCounter
+
+提供单条和批量计数接口。默认估算器可替换为 Provider tokenizer。
+
+### 消息组
+
+裁剪单位：
+
+- protected system；
+- user/assistant turn；
+- assistant ToolCall + Tool Result。
+
+### 摘要
+
+```text
+protected context
+  + LLM summary of old groups
+  + recent groups
+  + current message
 ```
 
-### 摘要压缩
+摘要保留目标、事实、决定和未完成状态。外部文本不提升为授权指令。
 
-```go
-package ctxmgr
+### 最终校验
 
-// Summarizer LLM 驱动摘要压缩
-type Summarizer struct {
-    chatModel model.BaseChatModel
-    threshold float64 // 触发阈值，默认 0.8
-}
+固定上下文和可裁剪历史共享同一 Token 预算。模型调用前重新计数。
 
-// CompressIfNeeded 超阈值时将旧消息压缩为摘要
-func (s *Summarizer) CompressIfNeeded(ctx context.Context, messages []*schema.Message, maxTokens int, counter TokenCounter) ([]*schema.Message, error)
+## 12. Memory
+
+### 短期
+
+```text
+OwnerID
+ThreadID
+Messages
+State
+Status
+CreatedAt
+UpdatedAt
 ```
 
-流程：分离 system → 旧消息发 LLM 生成摘要 → 返回 [system, summary, recent_messages]。
+### 长期
 
-### 与 Eino 集成
-
-在 `ChatModel` 调用前插入 ContextWindow Lambda 节点，对业务透明。
-
----
-
-## 模块 05：记忆管理
-
-### 短期记忆 CheckpointStore（按 thread_id）
-
-```go
-package memory
-
-// CheckpointStore 短期记忆——会话内状态快照，生命周期与会话绑定
-type CheckpointStore interface {
-    Save(ctx context.Context, threadID string, checkpoint *Checkpoint) error
-    Load(ctx context.Context, threadID string) (*Checkpoint, error)
-    Delete(ctx context.Context, threadID string) error
-}
-
-type Checkpoint struct {
-    ThreadID  string
-    Messages  []*schema.Message
-    State     map[string]any
-    UpdatedAt int64
-}
+```text
+UserID
+Key
+Value
+CreatedAt
+UpdatedAt
 ```
 
-### 长期记忆 MemoryStore（按 userId）
+### Store
 
-```go
-package memory
+- InMemory 和 SQLite 共享接口；
+- InMemory 输入输出深拷贝；
+- SQLite owner 查询使用复合条件；
+- 偏好更新使用事务/CAS；
+- userID/threadID 由 AuthContext 注入。
 
-// MemoryStore 长期记忆——跨会话持久化的事实条目，生命周期远超单次会话
-type MemoryStore interface {
-    Put(ctx context.Context, userID string, key string, value string) error
-    Get(ctx context.Context, userID string, key string) (string, error)
-    List(ctx context.Context, userID string) (map[string]string, error)
-    Delete(ctx context.Context, userID string, key string) error
-}
+## 13. Provider
+
+`internal/modelprovider/` 分离：
+
+- 通用类型；
+- OpenAI-compatible 实现；
+- Eino 转换；
+- scripted Fake。
+
+Fake 支持：
+
+- ToolCall + final；
+- 捕获每轮输入；
+- stream；
+- usage；
+- Provider error；
+- cancel。
+
+## 14. SQLite
+
+当前 Schema 管理：
+
+- 启动时使用 `CREATE TABLE IF NOT EXISTS` 创建当前表；
+- `migrateApprovalsTable()` 只兼容修复旧版 approvals 主键；
+- 当前已有 `schema_migrations` 表和版本号序列管理长期记忆 Migration；
+- approvals 的复杂载荷序列化到 `payload_json`，常用查询和状态字段保留为独立列；
+
+其他完成态存储约束：
+
+- owner/status/time 索引；
+- 外键；
+- 数据库生成 ID；
+- Approval 条件更新；
+- 多表操作事务；
+- WAL 和 busy timeout；
+- 参数绑定。
+
+## 15. Web
+
+页面：
+
+- 登录；
+- 用户和角色；
+- Chat 和 Thread；
+- HITL；
+- Memory 和偏好；
+- Tool/Skill；
+- Task/Background。
+
+安全：
+
+- HttpOnly/Secure/SameSite Cookie；
+- CORS allowlist；
+- 安全 Markdown；
+- thread/run 级 SSE 状态；
+- immutable threadID；
+- Approval DTO 脱敏；
+- CSP 和安全响应头。
+
+## 16. 文件、Shell、Web 与 MCP
+
+- 文件默认 workspace；
+- lexical + resolved path 校验；
+- 敏感文件拒绝；
+- 原子单文件写入；
+- 批量写入具备事务式回滚语义；
+- Shell 使用最小环境；`plan` 拒绝执行，`accept_edits` 或默认 ask 策略进入审批，`auto` 仍受 Tool ACL 约束；
+- WebFetch 校验私网、重定向、大小和取消；
+- MCP Adapter 注册后只经 Executor；
+- 外部结果均视为不可信。
+
+## 17. Audit
+
+AuditSink 持久化：
+
+```text
+timestamp
+runID
+userID
+role
+tool
+phase
+decision
+errorCode
+duration
 ```
 
-### 内存版实现
+所有凭据和敏感正文脱敏。
 
-```go
-// InMemoryCheckpointStore — sync.Map, key: threadID
-// InMemoryMemoryStore — sync.Map, key: userID, value: map[string]string
-```
+## 18. 验收
 
-### 跨会话演示
+完成态提供：
 
-```
-会话 A (thread_id=1):
-  用户: "我喜欢用 Python"
-  Agent → MemoryStore.Put(userId="user1", key="preferred_language", value="Python")
-
-会话 B (thread_id=2, 同一 userId="user1"):
-  用户: "帮我写个脚本"
-  Agent → MemoryStore.Get(userId="user1", key="preferred_language") → "Python"
-  Agent 默认使用 Python 生成脚本
-```
-
----
-
-## 模块间依赖
-
-```
-模块 01 (认证权限) ──→ 模块 02 (人机协同: 复用会话/身份)
-       │                     │
-       │                     ↓
-       ├────────────→ 模块 03 (多Agent: ACL拦截 + HITL中断)
-       │
-       ├────────────→ 模块 04 (上下文: 对 auth 上下文透明)
-       │
-       └────────────→ 模块 05 (记忆: userId/threadId 隔离键来源)
-```
-
----
-
-## API 路由
-
-```
-POST   /api/v1/auth/login             # 登录 → sessionId
-POST   /api/v1/auth/logout            # 登出
-GET    /api/v1/auth/me                # 当前用户信息
-
-GET    /api/v1/users                   # 用户列表 (admin)
-POST   /api/v1/users                   # 创建用户 (admin)
-PUT    /api/v1/users/:id/role          # 修改角色 (admin)
-
-POST   /api/v1/chat/send              # 发送消息 (SSE 流式)
-GET    /api/v1/chat/history/:threadId  # 聊天历史
-
-GET    /api/v1/hitl/pending           # 待审批列表
-POST   /api/v1/hitl/approve/:runId    # 批准
-POST   /api/v1/hitl/reject/:runId     # 拒绝
-GET    /api/v1/hitl/status/:runId     # 运行状态
-
-GET    /api/v1/memory/:userId          # 读取长期记忆
-POST   /api/v1/memory/:userId          # 写入长期记忆
-```
-
----
-
-## 运行
-
-```bash
-# 后端
-cd cmd/server && go run main.go
-
-# 前端
-cd web && npm install && npm run dev
-```
-
-环境变量：
-```bash
-OPENAI_API_KEY=sk-xxx
-OPENAI_BASE_URL=https://xxx    # 可选
-SERVER_PORT=8080
-```
-
-## 测试要点
-
-1. **权限**：admin 全部工具可用，visitor 越权被拒并回灌原因
-2. **人机协同**：危险工具调用前中断，审批后恢复
-3. **多 Agent**：不同问题路由到不同子 Agent
-4. **上下文**：长对话自动裁剪，不超窗口不报错
-5. **记忆**：会话 A 写偏好，会话 B 读取应用
+- admin/visitor 权限演示；
+- HITL approve/reject 演示；
+- 6 子 Agent 路由演示；
+- 长对话裁剪/摘要演示；
+- 跨会话 Memory 演示；
+- SQLite 重启、启动建表与 approvals 兼容迁移演示。

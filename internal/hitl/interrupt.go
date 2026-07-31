@@ -19,11 +19,12 @@ import (
 // caused an Eino interrupt. The HTTP layer must persist these fields together
 // with the interrupt context ID emitted by Eino.
 type PendingApprovalRequest struct {
-	ApprovalID  string `json:"approval_id"`
-	Description string `json:"description"`
-	ToolName    string `json:"tool_name"`
-	ToolArgs    string `json:"tool_args"`
-	ToolCallID  string `json:"tool_call_id,omitempty"`
+	ApprovalID   string               `json:"approval_id"`
+	Description  string               `json:"description"`
+	Presentation ApprovalPresentation `json:"presentation"`
+	ToolName     string               `json:"tool_name"`
+	ToolArgs     string               `json:"tool_args"`
+	ToolCallID   string               `json:"tool_call_id,omitempty"`
 }
 
 var pendingApprovals sync.Map // key: runID + NUL + toolCallID, value: PendingApprovalRequest
@@ -31,6 +32,7 @@ var pendingApprovals sync.Map // key: runID + NUL + toolCallID, value: PendingAp
 type runIDKey struct{}
 type approvalCapabilityKey struct{}
 type approvalRejectionKey struct{}
+type approvalSuggestionKey struct{}
 
 func WithRunID(ctx context.Context, runID string) context.Context {
 	return context.WithValue(ctx, runIDKey{}, runID)
@@ -161,6 +163,43 @@ func WithApprovalRejection(ctx context.Context, payload *InterruptPayload) conte
 	return context.WithValue(ctx, approvalRejectionKey{}, outcome)
 }
 
+type suggestionOutcome struct {
+	runID         string
+	ownerID       string
+	toolName      string
+	canonicalArgs string
+	feedback      string
+	expiresAt     time.Time
+	used          atomic.Bool
+}
+
+// WithApprovalSuggestion records a soft rejection with user feedback in a
+// targeted resume context. ConsumeApprovalCapability returns
+// ErrApprovalSuggested for the exact call, allowing the agent to re-plan.
+func WithApprovalSuggestion(ctx context.Context, payload *InterruptPayload, feedback string) context.Context {
+	if payload == nil {
+		return ctx
+	}
+	outcome := &suggestionOutcome{
+		runID:         payload.RunID,
+		ownerID:       payload.EffectiveOwnerID(),
+		toolName:      payload.ToolName,
+		canonicalArgs: payload.ToolArgs,
+		feedback:      feedback,
+		expiresAt:     time.Unix(payload.ExpiresAt, 0),
+	}
+	return context.WithValue(ctx, approvalSuggestionKey{}, outcome)
+}
+
+// GetSuggestionFeedback extracts the suggestion feedback text from context.
+// Returns empty string if no suggestion is present.
+func GetSuggestionFeedback(ctx context.Context) string {
+	if suggested, ok := ctx.Value(approvalSuggestionKey{}).(*suggestionOutcome); ok && suggested != nil {
+		return suggested.feedback
+	}
+	return ""
+}
+
 // ConsumeApprovalCapability validates and atomically consumes the capability
 // for one exact tool invocation.
 func ConsumeApprovalCapability(ctx context.Context, use ApprovalUse) error {
@@ -171,6 +210,38 @@ func consumeApprovalCapabilityAt(ctx context.Context, use ApprovalUse, now time.
 	canonical, err := validateApprovalUse(use)
 	if err != nil {
 		return err
+	}
+
+	// Suggestion takes priority: soft rejection with feedback for the agent to re-plan.
+	if suggested, ok := ctx.Value(approvalSuggestionKey{}).(*suggestionOutcome); ok && suggested != nil {
+		if suggested.used.Load() {
+			if err := matchApprovalUse(
+				use,
+				canonical,
+				suggested.runID,
+				suggested.ownerID,
+				suggested.toolName,
+				suggested.canonicalArgs,
+			); err == nil {
+				return ErrApprovalSuggested
+			}
+			return ErrNoApprovalCapability
+		}
+		if err := matchApprovalUse(
+			use,
+			canonical,
+			suggested.runID,
+			suggested.ownerID,
+			suggested.toolName,
+			suggested.canonicalArgs,
+		); err != nil {
+			return err
+		}
+		if !suggested.expiresAt.After(now) {
+			return ErrApprovalExpired
+		}
+		suggested.used.CompareAndSwap(false, true)
+		return ErrApprovalSuggested
 	}
 
 	if rejected, ok := ctx.Value(approvalRejectionKey{}).(*rejectionOutcome); ok && rejected != nil {

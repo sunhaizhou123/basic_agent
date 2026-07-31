@@ -1,382 +1,259 @@
 # CLAUDE.md
 
-## 项目简介
+## 项目与需求
 
-奶包 Agent 基础框架，Go + Eino（v0.9.12）实现。源自星云训练营实训作业，五大模块：登录用户权限管理 / 人机协同 / 多Agent与工具调用 / 上下文管理 / 记忆管理。
+本仓库使用 Go 1.25、Eino ADK 0.9.12、Gin、SQLite 和原生 Web 实现通用 Agent 基础框架。
 
-技术栈：Go 1.25 + Eino ADK + Gin + SQLite（modernc.org/sqlite）。前后端分离，API 前缀 `/api/v1/`。
+需求优先级：
 
-当前状态：五大模块骨架已实现，核心亮点是 ACL 三层包装链（budget→hitl→acl），但存在多个用户隔离 bug 和安全隐患需修复。
-
----
-
-## 需求优先级
-
-```
-WPS 作业文档明确要求 > CLAUDE.md > docs/design.md > 现有已测试代码 > 参考项目
+```text
+WPS《星云训练营-实训作业-基础部分》
+  > 用户当前明确要求
+  > CLAUDE.md
+  > docs 设计文档
+  > 参考项目
 ```
 
-冲突时以作业文档为准。任何与作业冲突的现有代码须修正。
+WPS 五个模块：
 
----
+1. 身份、Session、RBAC、Tool ACL、多用户隔离和 Web；
+2. HITL interrupt/resume、CheckpointStore、批准/拒绝和 Web；
+3. Tool/ToolRegistry/ToolResult、ReAct、MaxIterations、Supervisor 2～3 个子 Agent；
+4. 消息数/Token 裁剪、system 保留、Tool 配对、TokenCounter、LLM 摘要；
+5. 短期 CheckpointStore、统一长期记忆 Service/Repository、跨会话偏好和隔离。
+
+## 完成态架构
+
+```text
+Config / Stores / Provider
+  -> ToolRegistry
+  -> ToolExecutor
+  -> 6 专业子 Agent（可并行多实例）
+  -> Supervisor
+  -> Eino Runner
+  -> Gin / SSE / Web
+```
+
+核心约束：
+
+- 一套生产 Runner；
+- 一个 ToolRegistry；
+- 一个 ToolExecutor；
+- 6 个专业子 Agent；
+- Skill 不扩大基础 Agent 数量或权限；
+- 所有 Tool 统一经过 Executor。
 
 ## 目录职责
 
-| 目录 | 职责 | 允许依赖 | 禁止依赖 |
-|------|------|---------|---------|
-| `cmd/server/` | 入口和初始化 | 所有 internal 包 | 无 |
-| `internal/auth/` | 模块01：认证、RBAC、Session、ACL 拦截 | 无 | agent, hitl, memory, ctxmgr |
-| `internal/hitl/` | 模块02：中断/恢复/审批/CheckpointStore(bytes级) | auth | agent, memory, ctxmgr |
-| `internal/agent/` | 模块03：ToolRegistry、Supervisor、ReAct、Tool包装链 | auth, hitl | memory, ctxmgr |
-| `internal/agent/tools/` | 具体工具实现（业务逻辑） | auth(取userID), hitl(中断), mcp | 直接调用 registry |
-| `internal/ctxmgr/` | 模块04：裁剪、TokenCounter、Summarizer | schema(Eino) | auth, hitl, agent |
-| `internal/memory/` | 模块05：CheckpointStore(结构级)、MemoryStore | schema(Eino) | auth, hitl, agent |
-| `internal/handler/` | Web API 层，路由和请求处理 | 所有 internal 包 | 无 |
-| `internal/store/` | SQLite 初始化和建表 | 无 | 业务逻辑 |
-| `internal/mcp/` | MCP 客户端抽象 | 无 | agent, handler |
-| `internal/skill/` | 技能注册和 Agent 构建 | agent | handler |
-| `internal/task/` | 任务追踪存储 | 无 | handler |
-| `internal/background/` | 后台任务管理 | 无 | handler |
-| `internal/cron/` | 定时调度 | 无 | handler |
-| `web/` | 前端页面 | 无 | 后端 Go 代码 |
+| 目录 | 职责 |
+|---|---|
+| `cmd/server/` | composition root、Runner、Gin、静态资源 |
+| `internal/agent/` | Registry、Executor、ToolResult、ReAct、Supervisor |
+| `internal/agent/tools/` | 具体 Tool 能力 |
+| `internal/auth/` | User、bcrypt、Session、RBAC、认证 |
+| `internal/hitl/` | Interrupt、Approval、Checkpoint |
+| `internal/ctxmgr/` | TokenCounter、裁剪、摘要 |
+| `internal/memory/` | 短期 Checkpoint、长期 Memory |
+| `internal/modelprovider/` | Provider、OpenAI Adapter、Fake |
+| `internal/handler/` | HTTP/SSE、上下文、恢复流程 |
+| `internal/store/` | SQLite Schema 初始化、approvals 兼容迁移 |
+| `internal/mcp/` | MCP Client 与 Tool Adapter |
+| `internal/skill/` | Skill 规格 |
+| `internal/task/` | Task Store |
+| `internal/cron/` | Cron Store 与 Scheduler |
+| `internal/background/` | 后台任务 |
+| `web/` | 原生前端 |
 
----
+Domain 不反向依赖 Gin Handler；MCP、Skill 和子 Agent 不直接调用 raw Tool。
 
-## 架构边界
+## 身份与授权
 
-```
-Handler (Gin API, 路由, SSE)
-    ↓ 只调 internal 各包的公开接口
-Agent Runtime (Supervisor, ReAct, ToolRegistry, 包装链)
-    ↓ 通过 context 传递 AuthContext，不反向依赖
-Domain (auth, hitl, memory, ctxmgr)
-    ↓ 各模块独立，互不依赖
-Infrastructure (store, mcp, config)
-```
-
-- Handler 可依赖所有包，但不得包含业务逻辑
-- Agent Runtime 不得反向调用 Handler
-- auth / hitl / memory / ctxmgr 互不依赖
-- 工具只做业务逻辑，权限校验由包装链完成
-
----
-
-## Agent Runtime 约束
-
-- **ReAct 循环**：使用 `adk.NewChatModelAgent`，MaxIterations 默认 10。禁止使用已废弃的 `flow/agent/react`
-- **Supervisor 模式**：`adk.NewAgentTool` 包装子 Agent，supervisor 通过工具调用路由。子 Agent 内部各自运行 ReAct
-- **停止条件**：模型不再请求工具 / 达到 MaxIterations / 用户中断
-- **Tool Result 回填**：Eino ADK 自动将工具结果序列化为 tool message 回灌对话历史
-- **错误传播**：工具返回 error 时，ADK 将错误信息回灌给 LLM，LLM 可据此调整
-- **Runtime 不绑定具体模型 SDK**：ChatModel 通过接口注入，切换 Provider 只改 main.go 初始化
-- **Runtime 不绕过统一执行入口**：所有工具调用必须经过 aclTool→hitlTool→budgetTool 包装链
-
----
-
-## Tool 系统约束
-
-### 定义与注册
-
-- 工具创建优先 `utils.InferTool`，自动生成 JSON Schema
-- `ToolRegistry`（`internal/agent/registry.go`）负责注册、查询、获取
-- 注册时必须指定 `ToolMeta`：`ReadOnly`/`Destructive`/`HITLAdminSkip`/`HITLRequired`
-- **默认策略**：未设置任何标记的工具视为需审批（fail-closed），不允许默认放行
-
-### 包装链（核心，借鉴 CC 多层拦截流水线）
-
-```
-rawTool → budgetTool(截断结果) → hitlTool(HITL检查) → aclTool(RBAC检查)
+```text
+Authentication
+  -> AuthContext
+  -> Role Resolution
+  -> Tool ACL
+  -> Operation Permission
+  -> Human Approval
+  -> Execution
 ```
 
-- `aclTool` 在最外层：权限不足直接返回字符串，不触发 HITL
-- `hitlTool` 决策流水线：恢复旁路 → 只读跳过 → admin跳过 → InterruptForApproval
-- `budgetTool` 在最内层：截断超过 30KB 的工具结果
+必须遵守：
 
-### Registry 与 Executor 分离
+- 未知身份、Session、角色、Tool、Schema、Permission 或 Approval 一律拒绝；
+- ACL 先于 Approval；
+- Tool 内不编写角色 ACL；
+- owner 查询同时包含资源 ID 和 userID；
+- threadID 不是独立授权证据；
+- 身份对 Tool/节点可见，对模型隐藏；
+- SessionID、密码和 API Key 不进入模型消息、ToolResult、API JSON、日志或 DOM；
+- Approval 绑定 run、owner、thread、tool、canonical args、expiry，并只消费一次；
+- Resume 恢复原调用者身份，审批者只产生 decision。
 
-- Registry（`ToolRegistry`）：负责发现和查询，不执行
-- Executor（包装链）：负责鉴权和执行
-- Tool（`internal/agent/tools/`）：负责具体能力
+## ToolRegistry 与 ToolExecutor
 
-### 禁止
+Registry 负责：
 
-- 在工具函数内部编写权限校验逻辑（核心扣分点）
-- 工具绕过包装链直接执行
-- 新增工具时未设置 ToolMeta
+- ToolInfo；
+- JSON Schema；
+- raw Tool；
+- ToolMeta；
+- 重名和定义完整性校验；
+- 稳定列表。
 
----
+Executor 负责：
 
-## 身份与权限约束
-
-### 认证链路
-
+```text
+lookup
+  -> parse/schema
+  -> ACL
+  -> Permission
+  -> Approval
+  -> timeout/cancel
+  -> raw Tool
+  -> output budget
+  -> ToolResult
+  -> audit
 ```
-Identity(AuthContext) → Role Resolution(RBAC) → Tool ACL(aclTool) → HITL(hitlTool) → Tool Execution
+
+约束：
+
+- 未设置显式 `ApprovalMode` 时，`HITLRequired` 进入审批；
+- `ApprovalMode` 在 ACL 之后生效：`plan` 拒绝修改、`accept_edits` 审批修改、`auto` 放行 Permission；
+- ApprovalMode 随 HITL 状态恢复，子 Agent 可继承请求模式或使用独立模式；
+- 所有失败路径 raw Tool 执行次数为 0；
+- ToolResult 使用稳定 code、message、metadata；
+- 外部结果标记 `trusted=false`；
+- AuditSink 记录脱敏安全事件；
+- 内置、MCP、direct 和子 Agent Tool 使用同一 Executor adapter。
+
+## ReAct 与 Supervisor
+
+- 使用 Eino ADK ChatModelAgent；
+- Tool Result 保留 ToolCallID；
+- Tool Result 在下一模型轮次前回填；
+- MaxIterations 产生稳定终止结果；
+- cancel/deadline 贯穿 Provider、Agent 和 Tool；
+- Supervisor 路由 explorer/planner/implementation/test/reviewer/research 六个专业子 Agent；
+- 子 Agent Tool 是父允许集合的显式子集；
+- 子 Agent 不含递归 AgentTool；
+- 子 Agent 使用独立任务上下文；
+- 同类型子 Agent 可创建多个实例并行运行（如 explorer_agent_1/2/3）。
+
+目标拓扑：
+
+```text
+supervisor
+  -> explorer_agent（×3，并行探索）
+  -> planner_agent（×1，规划调度）
+  -> implementation_agent（×2，代码实现）
+  -> test_agent（×2，测试验证）
+  -> reviewer_agent（×2，代码审查）
+  -> research_agent（×3，信息检索）
 ```
 
-### 关键约束
+## HITL
 
-- `AuthContext`（`internal/auth/auth.go`）沿 `context.Context` 透传，对 LLM 隐藏，对工具与节点可见
-- `ACLInterceptor`（`internal/auth/middleware.go`）集中校验，从 context 取 AuthContext，查 `RolePermissions`
-- 权限不明确时必须 **fail-closed**：未知角色返回拒绝，不得默认允许
-- `RolePermissions`（`internal/auth/rbac.go`）配置驱动，admin 通配符 `*`，visitor 白名单
-- Session（`internal/auth/session.go`）必须包含 `UserID`（owner）
+Eino 恢复语义为“节点重跑”：
 
-### 必须修复的当前问题
+- approve：精确 capability 消费一次，raw Tool 执行一次；
+- reject：返回拒绝 ToolResult，raw Tool 执行 0 次；
+- replay、过期、参数或 owner 不匹配：拒绝；
+- 第二个危险 Tool：重新审批；
+- Tool 业务逻辑满足幂等要求。
 
-- `internal/handler/hitl.go`：审批接口不验证审批者是否为同一用户 → 任何认证用户可审批其他用户的中断
-- `internal/handler/chat.go:372-374`：`isOwner` 用字符串前缀匹配，userID="1" 会误匹配 threadID="10_xxx" → 改用精确分隔符匹配
-- `internal/auth/sqlite_session.go:33`：ExpiresAt 设为 100 年后，Get 不做过期检查 → 必须修复
-- 密码明文存储（`internal/auth/rbac.go:72-73`）→ 应改为哈希
-
----
-
-## Session 与多用户隔离
-
-### 隔离规则
-
-- `userId` 作为用户级隔离键，`threadId` 作为会话级隔离键
-- threadId 格式：`{userID}_{timestamp}`，从 AuthContext 获取 userID，不使用全局变量
-- Session 查询必须验证 `user_id`，不能只凭 `session_id`
-- 所有数据访问（Memory、Checkpoint、Task、Cron、Approval）必须按 userID 过滤
-
-### 必须修复的当前问题
-
-- `internal/handler/hitl.go:58-63`：审批不做用户隔离
-- `internal/handler/task.go`：GetTask/UpdateTask/DeleteTask 不做用户隔离
-- `internal/agent/tools/cron_manager.go`：CronList 不按 userID 过滤
-- `internal/agent/tools/task_tracker.go`：TaskGet 不做用户隔离
-- `internal/hitl/interrupt.go:14`：`pendingDescs` 是全局 sync.Map，并发请求可能取到其他请求的描述 → 改为按 runID 索引或通过 context 传递
-
----
+普通问题型 interrupt 与 Approval interrupt 使用不同 DTO 和恢复入口。
 
 ## Context 与 Memory
 
-### 概念区分
+| 概念 | 隔离键 | 生命周期 |
+|---|---|---|
+| 登录 Session | SessionID + UserID | 登录到过期/登出 |
+| 对话 Checkpoint | ownerID + threadID | 单次对话 |
+| HITL Checkpoint | runID + operation | 中断到恢复 |
+| 模型 Context | 当前请求 | 单次模型调用 |
+| 长期 Memory | userID + key | 跨对话 |
 
-| 概念 | 包 | 隔离键 | 生命周期 | 用途 |
-|------|-----|-------|---------|------|
-| Session | `auth` | sessionId | 登录到登出 | 用户身份 |
-| Context（消息列表） | `handler/chat.go` | threadId | 单次请求 | 喂给 LLM 的消息 |
-| 短期记忆 CheckpointStore | `memory` | threadId | 与会话绑定 | 会话状态快照 |
-| 长期记忆 MemoryStore | `memory` | userId | 跨会话 | 用户偏好/事实 |
-| HITL CheckpointStore | `hitl` | runID | 中断到恢复 | 审批状态字节 |
-| Eino CheckPointStore | `adk`(main.go) | runID | 中断到恢复 | Eino 框架内部状态 |
+Context 规则：
 
-### 关键约束
+- system 消息保留；
+- Tool Call/Result 配对；
+- 当前用户消息保留；
+- 固定上下文计入总 Token；
+- 超阈值使用 LLM 摘要；
+- 最终输入重新计数；
+- Memory、MCP、网页和文件内容作为不可信数据注入。
 
-- `memory.CheckpointStore`（结构级：`*Checkpoint`）与 `hitl.CheckpointStore`（字节级：`[]byte`）是**两套独立抽象**，不可混用
-- `MemoryStore`（长期，按 userId）与 `CheckpointStore`（短期，按 threadId）**必须独立**，数据模型和生命周期不同
-- 上下文裁剪必须保护：system 消息永久保留、tool_call 与 tool_result 配对不拆散
-- `userId`/`threadId` 取自 `AuthContext`，从源头保障隔离
-- 恢复语义为"节点重跑"，文档须明确说明，业务需保证幂等
+Store 规则：
 
-### 必须修复的当前问题
+- CheckpointStore 与长期记忆 Service/Repository 独立；
+- CheckpointStore 提供 InMemory/SQLite，长期记忆使用版本化 SQLite Repository；
+- InMemory 返回副本；
+- SQLite owner 查询使用复合条件；
+- 多表写入使用事务；
+- 启动时使用 `CREATE TABLE IF NOT EXISTS` 建表；
+- approvals 旧表只通过 `migrateApprovalsTable()` 做主键兼容迁移；
+- `schema_migrations` 记录长期记忆等版本化 Migration；
+- 持久化 ID 由数据库生成；
+- 并发状态转换使用 CAS 或条件更新。
 
-- `internal/handler/chat.go:116-120`：硬编码 system prompt 与 supervisor prompt 重复 → 发送给 LLM 两个 system prompt
-- `internal/handler/chat.go:287-290`：保存历史时不保存 tool_call/tool_result → 恢复后 LLM 无法感知之前调用的工具
+## Web 安全
 
----
+- Session 使用 HttpOnly、Secure、SameSite Cookie 或等价机制；
+- CORS 使用明确 allowlist；
+- Markdown 先转义再渲染；
+- 链接只允许安全 scheme；
+- SSE 状态按 thread/run 隔离；
+- 请求捕获 immutable threadID；
+- Approval 响应只包含脱敏业务字段；
+- 演示账号不进入生产环境。
 
-## Subagent 约束
+## 文件、Shell、WebFetch 与 MCP
 
-- 子 Agent 工具集必须是父 Agent 工具集的子集：`child_tools ⊆ parent_allowed_tools`
-- 子 Agent 权限不得扩大：`child_permissions ⊆ parent_permissions`
-- 子 Agent 拥有独立上下文，不共享父 Agent 的对话历史
-- MaxIterations 默认 10，子 Agent 与父 Agent 相同
-- 子 Agent 的工具调用仍经过 aclTool 包装链
+- 文件 Tool 默认限制 workspace；
+- 解析 symlink/junction 和敏感路径；
+- 写入使用原子替换或事务式批量策略；
+- Shell 仅高权限角色可见；`plan` 拒绝、`accept_edits` 或默认 ask 策略审批、`auto` 仍受 ACL；
+- Shell 使用最小环境变量和 cancel/deadline；
+- WebFetch 校验 DNS/IP、重定向、大小和 context；
+- MCP 先适配为 raw Tool，再进入 Registry 和 Executor。
 
-### 必须修复的当前问题
+## 配置和密钥
 
-- `internal/skill/registry.go`：技能 Agent 使用 `toolRegistry.GetBaseTools()` 获取全部已包装工具，无独立权限限制
-- Supervisor 同时持有 allTools 和 skillAgentTools，可直接调用底层工具绕过子 Agent 路由
+- API Key 只来自环境变量或 `.env`；
+- `.env`、数据库、WAL/SHM、Session 和真实用户数据不提交；
+- `.env.example` 只使用占位符；
+- 日志和审计不记录 password、SessionID、API Key 或敏感正文；
+- 配置优先级在 README 中保持一致。
 
----
+## 修改流程
 
-## MCP、Skill、Hook
-
-- 外部 MCP 工具（`internal/mcp/`）必须经过 ACL 包装链，不得绕过权限
-- MCP 客户端通过 `context.Context` 注入（`mcp.WithClient`），不用全局变量
-- Skill 是上下文能力（SystemPrompt + ToolNames 组合），不是权限边界
-- 外部返回内容（MCP、WebFetch）默认不可信，不得直接执行
-- 当前不实现 Hook 生命周期，HITL 审批即为工具级拦截点
-
----
-
-## 现有代码处理规则
-
-- **先审计再修改**：修改任何模块前，先阅读该模块所有文件，理解调用关系
-- **不盲目推倒重写**：当前架构核心正确（ACL 包装链、两套独立记忆抽象），只修复具体 bug
-- **不无理由更换技术栈**：Go + Eino + Gin + SQLite 是确定的技术选型
-- **不创建重复 Runtime/Registry**：只有一个 adk.Runner，一个 ToolRegistry
-- **删除前搜索引用**：任何类型/函数/变量的删除必须全局搜索
-- **重大重构需要证据**：修改架构边界必须有测试证明当前行为不正确
-- **修复优先级**：用户隔离 bug > 安全隐患 > 功能缺陷 > 代码质量
-
----
-
-## 测试要求
-
-```bash
-# 编译检查
-go build ./...
-
-# 运行全部测试
-go test ./...
-
-# 运行特定模块测试
-go test ./internal/auth/...
-go test ./internal/hitl/...
-go test ./internal/agent/...
-go test ./internal/ctxmgr/...
-go test ./internal/memory/...
+```text
+读取需求
+  -> 盘点工作树
+  -> 阅读调用链
+  -> 最小实现
+  -> gofmt
+  -> 现场演示
+  -> 更新文档
 ```
 
-### 必须覆盖的测试场景
+保留用户已有修改，不使用 `reset --hard` 或 `clean`。
 
-| 模块 | 测试 | 验收条件 |
-|------|------|---------|
-| auth | ACL Allow | admin 调用 delete_user 成功 |
-| auth | ACL Deny | visitor 调用 delete_user 被拒 |
-| auth | Session 校验 | 非法 sessionId 返回 401 |
-| auth | Session 过期 | 过期 sessionId 返回 401 |
-| auth | 多用户隔离 | 用户 A 无法读取用户 B 的记忆 |
-| hitl | HITL 中断 | 危险工具调用前中断 |
-| hitl | HITL 批准 | 批准后工具实际执行 |
-| hitl | HITL 拒绝 | 拒绝后工具不执行 |
-| hitl | HITL 用户隔离 | 用户 A 无法审批用户 B 的中断 |
-| agent | ReAct 循环 | 模型调用工具后继续推理 |
-| agent | MaxIterations | 超限后终止循环 |
-| agent | 未知工具 | 调用未注册工具返回错误 |
-| ctxmgr | system 消息保留 | 裁剪后 system 消息仍在 |
-| ctxmgr | tool 配对不拆散 | tool_call 与 tool_result 保持配对 |
-| ctxmgr | Token 裁剪 | 超过 maxTokens 后自动裁剪 |
-| memory | 短期记忆隔离 | 不同 threadId 的 Checkpoint 互不干扰 |
-| memory | 长期记忆隔离 | 不同 userId 的 Memory 互不干扰 |
-| memory | 跨会话记忆 | 会话 A 写偏好，会话 B 可读取 |
+## 参考项目
 
-不得声称未运行的测试通过。
+以下目录仅供静态洁净室研究，禁止修改或运行：
 
----
+- `D:\VSCodeProjects\claude-code-sourcemap`
+- `D:\VSCodeProjects\claude-code`
 
-## 安全约束
-
-- **工具越权**：ACL 拦截必须在 HITL 之前，权限不足不触发审批
-- **Session 越权**：任何数据查询必须验证 userID
-- **数据泄漏**：Memory/Checkpoint 按 userId 隔离，禁止跨用户访问
-- **路径穿越**：文件工具（read/write/edit）必须校验路径不超出工作目录
-- **命令注入**：BashTool 已用 `CommandContext`，不得拼接用户输入到 shell 命令
-- **Prompt Injection**：外部内容（MCP/WebFetch）默认不可信
-- **Subagent 权限扩大**：子 Agent 工具集和权限不得超出父 Agent
-- **API Key**：只从环境变量或 `.env` 获取，禁止写入源码/测试/日志
-- **日志脱敏**：不得打印 sessionId、password、API Key
-- **Approval 伪造**：审批必须验证请求者身份
-
----
-
-## 密钥与配置
-
-- API Key 只能来自环境变量（`OPENAI_API_KEY`）或 `.env` 文件
-- 禁止写入源码、测试文件、日志
-- `.env` 不提交到 Git（`.gitignore` 已排除）
-- 提供 `.env.example` 时只包含占位符：`OPENAI_API_KEY=sk-your-key-here`
-- 预置演示密码（`admin123`/`visitor123`）仅用于开发演示，生产环境必须移除
-
----
-
-## 开发流程
-
-每次修改必须执行：
-
-```
-读取需求 → 检查现有实现 → 设计最小修改 → 编写/更新测试 → 实现 → go build ./... → go test ./... → 更新文档
-```
-
-- 不只输出计划后停止
-- 修改涉及接口变更时，先更新接口定义，再更新实现
-- 修改涉及数据库表结构时，同步更新 `internal/store/sqlite.go` 的 `createTables`
-
-### 构建和运行
-
-```bash
-# 启动后端
-cd cmd/server && go run main.go
-
-# 环境变量
-OPENAI_API_KEY=sk-xxx
-OPENAI_BASE_URL=https://xxx    # 可选
-MODEL_NAME=gpt-4o-mini         # 默认
-SERVER_PORT=8080                # 默认
-```
-
----
-
-## Git 约束
-
-允许：`git status`、`git diff`、`git log`、`git show`
-
-未经用户明确要求禁止：commit、push、reset --hard、clean -fd、rebase、force push、删除分支、创建 PR
-
----
-
-## 参考项目约束
-
-| 项目 | 路径 | 用途 | 规则 |
-|------|------|------|------|
-| claude-code-sourcemap | `D:\VSCodeProjects\claude-code-sourcemap` | 研究 Agent Loop、Tool、Permission、Session | 只读，禁止修改/运行 |
-| claude-code | `D:\VSCodeProjects\claude-code` | 研究完整 Agent 工程的目录组织、模块拆分 | 只读，禁止修改 |
-
-### 洁净室约束
-
-禁止在 basic_agent 中：
-- 大段复制参考源码
-- 复制 Claude Code 系统提示词、产品文案、品牌
-- 复制私有服务地址、登录流程、遥测代码
-- 将参考项目改名后作为自己的实现
-
-正确流程：阅读源码 → 总结设计目的 → 提炼抽象接口 → 结合 WPS 要求重新设计 → 在 basic_agent 中独立实现
-
-### 可借鉴的设计思想
-
-- 多层拦截流水线（ACL→HITL→Budget）已在本项目中实现
-- buildTool 工厂模式提供安全默认值
-- 子 Agent 权限不扩大原则
-- Tool Result 大小预算控制
-- MCP 工具统一纳入权限系统
-
-### 不借鉴的功能
-
-Goal 系统、Ultracode、Remote Control、Buddy、语音、遥测、REPL、Sandbox、Fork Subagent、Daemon、Speculation
-
----
+只提炼执行顺序、接口和安全边界，不复制源码、系统提示词、产品文案、认证、服务地址或遥测。
 
 ## 完成标准
 
-### 需求覆盖
+某项标记为完成必须同时满足：
 
-- [ ] 模块01：登录→Session校验→RBAC→ACL框架统一拦截→多用户隔离→Web演示
-- [ ] 模块02：中断→审批/拒绝→CheckpointStore→进程内恢复→Web演示
-- [ ] 模块03：ToolRegistry→ReAct循环+MaxIterations→Supervisor中心路由→三框架对比文档
-- [ ] 模块04：消息数裁剪→Token数裁剪+TokenCounter→LLM摘要压缩→长对话演示
-- [ ] 模块05：CheckpointStore(短期)→MemoryStore(长期)→InMemory实现→跨会话偏好记忆演示
-
-### 架构
-
-- [ ] ACL 拦截在包装链中（不在工具内部）
-- [ ] CheckpointStore 与 MemoryStore 两套独立抽象
-- [ ] userId/threadId 从 AuthContext 获取，不使用全局变量
-- [ ] 所有接口有 InMemory 默认实现
-
-### 安全
-
-- [ ] 审批接口验证用户身份
-- [ ] 所有数据访问按 userID 隔离
-- [ ] 无 API Key 硬编码
-- [ ] Session 有过期机制
-
-### 可运行
-
-- [ ] `go build ./...` 无错误
-- [ ] `go test ./...` 全部通过
-- [ ] 现场可演示 admin vs visitor 权限差异
-- [ ] 现场可演示人机协同审批流程
+1. 与 WPS 需求一致；
+2. 生产 composition root 已接入；
+3. 现场 Web 演示验证；
+4. 需要 Web、模型或 MCP 的项目完成对应现场演示。

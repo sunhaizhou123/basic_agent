@@ -45,15 +45,18 @@ func ListSessionsTool(ctx context.Context, p ListSessionsParams) (string, error)
 	type sessionInfo struct {
 		ID        string `json:"id"`
 		UserID    string `json:"user_id"`
-		CreatedAt int64  `json:"created_at"`
-		ExpiresAt int64  `json:"expires_at"`
+		CreatedAt string `json:"created_at"`
+		ExpiresAt string `json:"expires_at"`
 	}
 	var sessions []sessionInfo
 	for rows.Next() {
 		var s sessionInfo
-		if err := rows.Scan(&s.ID, &s.UserID, &s.CreatedAt, &s.ExpiresAt); err != nil {
+		var createdAt, expiresAt int64
+		if err := rows.Scan(&s.ID, &s.UserID, &createdAt, &expiresAt); err != nil {
 			return "", fmt.Errorf("读取会话失败: %w", err)
 		}
+		s.CreatedAt = formatTime(createdAt)
+		s.ExpiresAt = formatTime(expiresAt)
 		sessions = append(sessions, s)
 	}
 	if len(sessions) == 0 {

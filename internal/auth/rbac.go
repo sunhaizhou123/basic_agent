@@ -35,6 +35,7 @@ func validateRole(role string) error {
 
 // User 用户模型
 type User struct {
+	TenantID string `json:"tenant_id"`
 	ID       string `json:"id"`
 	Name     string `json:"name"`
 	Password string `json:"-"`
@@ -45,47 +46,87 @@ type User struct {
 //
 // 两级角色设计：
 //   - admin:   通配符 "*" — 全部工具可用。仅有一个预置账号 admin/admin123。
-//   - visitor: 只读工具 + 个人偏好记忆。不可修改系统数据（文件/命令/任务/cron/worktree）。
+//   - visitor: 可使用显式列出的普通工具、owner-scoped 个人数据工具和内置技能；
+//     不在 allowlist 中的新增能力默认拒绝。文件与 shell 另有路径及意图防护。
 //
 // 所有主动注册的账号默认为 visitor。admin 不可通过注册创建，只能通过创建用户 API 由已有 admin 操作。
 var rolePermissions = map[string][]string{
-	"admin": {"*"},
-	"visitor": {
-		// --- 只读信息工具 ---
-		"get_weather", "calculator", "grep", "glob", "read",
+	RoleAdmin: {"*"},
+	RoleVisitor: {
+		// 普通只读与工作区能力；写入和命令仍需经过 ApprovalMode、路径及意图防护。
+		"get_weather", "calculator", "read", "glob", "grep",
+		"code_search", "memory_search",
 		"web_search", "web_fetch",
-		// --- 个人数据（偏好与记忆，不涉及系统数据） ---
-		"save_preference", "list_preference",
-		"save_memory", "recall_memory",
-		// --- 用户交互 ---
-		"ask_user_question",
-		"enter_plan_mode", "exit_plan_mode",
-		// --- 只读子 Agent（不含 workspace_agent，因其需要文件/命令权限） ---
-		"math_agent", "research_agent",
-		// --- 只读任务/定时查询 ---
-		"task_get", "task_list", "task_output", "cron_list",
-		// --- 只读 MCP 文档 ---
-		"mcp_dingtalk", "mcp_wps",
+		"write", "batch_write", "edit", "notebook_edit", "bash",
+		// 当前登录用户自己的偏好、记忆和历史。
+		"save_preference", "list_preference", "save_memory", "recall_memory",
+		"list_threads", "get_thread_history",
+		// 用户交互、任务、定时任务和工作树。
+		"ask_user_question", "enter_plan_mode", "exit_plan_mode",
+		"task_create", "task_get", "task_list", "task_update", "task_output", "task_stop",
+		"cron_create", "cron_delete", "cron_list",
+		"enter_worktree", "exit_worktree",
+		// Supervisor 编排工具：批量打包审批、依赖感知执行计划。
+		// 内部每个操作仍走完整 Executor 管线（ACL → permission → approval → audit）。
+		"batch_execute", "plan_execute",
+			// 内置文档连接和专业子 Agent。
+			"mcp_dingtalk", "mcp_wps",
+		"explorer_agent*", "planner_agent*", "implementation_agent*",
+		"reviewer_agent*", "research_agent*",
+		// 当前内置 Skill 注册表。项目自定义 Skill 不自动放行；新增内置 Skill
+		// 必须显式加入，并由回归测试校验此列表与 bundled registry 一致。
+		"diagnose_skill", "memory_skill", "research_skill",
+		"schedule_skill", "workspace_skill", "wps_skill",
+	},
+}
+
+// roleDeniedPermissions 优先于 rolePermissions，作为系统数据管理入口的
+// defense-in-depth 拒绝层。owner-scoped 的 list_threads/get_thread_history 不在此列。
+var roleDeniedPermissions = map[string][]string{
+	RoleVisitor: {
+		"delete_user",
+		"list_users",
+		"delete_thread",
+		"admin_recall_memory", "admin_save_memory", "delete_memory",
+		"list_sessions", "delete_session",
 	},
 }
 
 // HasPermission 检查角色是否有权限调用指定工具
-// 支持通配符 "*" 和前缀通配符（如 "task_*"）
+// 拒绝规则优先；允许和拒绝规则均支持 "*" 与前缀通配符（如 "task_*"）。
 func HasPermission(role, toolName string) bool {
 	perms, ok := rolePermissions[role]
 	if !ok {
 		return false
 	}
+	if IsExplicitlyDenied(role, toolName) {
+		return false
+	}
 	for _, p := range perms {
-		if p == "*" || p == toolName {
-			return true
-		}
-		// 前缀通配符：如 "task_*" 匹配 "task_create"、"task_list" 等
-		if strings.HasSuffix(p, "*") && strings.HasPrefix(toolName, strings.TrimSuffix(p, "*")) {
+		if matchesPermission(p, toolName) {
 			return true
 		}
 	}
 	return false
+}
+
+// IsExplicitlyDenied reports whether a named deny rule applies. Callers that
+// need to audit permission coverage can distinguish an intentional denial from
+// the fail-closed default for an unclassified capability.
+func IsExplicitlyDenied(role, toolName string) bool {
+	for _, denied := range roleDeniedPermissions[role] {
+		if matchesPermission(denied, toolName) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesPermission(pattern, toolName string) bool {
+	return pattern == "*" ||
+		pattern == toolName ||
+		(strings.HasSuffix(pattern, "*") &&
+			strings.HasPrefix(toolName, strings.TrimSuffix(pattern, "*")))
 }
 
 // HashPassword 对密码进行 bcrypt 哈希
@@ -123,8 +164,8 @@ func NewInMemoryUserStore() *InMemoryUserStore {
 	s := &InMemoryUserStore{}
 	adminHash, _ := HashPassword("admin123")
 	visitorHash, _ := HashPassword("visitor123")
-	s.users.Store("admin", &User{ID: "1", Name: "admin", Password: adminHash, Role: "admin"})
-	s.users.Store("visitor", &User{ID: "2", Name: "visitor", Password: visitorHash, Role: "visitor"})
+	s.users.Store("admin", &User{TenantID: "default", ID: "1", Name: "admin", Password: adminHash, Role: "admin"})
+	s.users.Store("visitor", &User{TenantID: "default", ID: "2", Name: "visitor", Password: visitorHash, Role: "visitor"})
 	return s
 }
 
@@ -156,6 +197,9 @@ func (s *InMemoryUserStore) Create(_ context.Context, user *User) error {
 	}
 	if strings.TrimSpace(user.ID) == "" || strings.TrimSpace(user.Name) == "" || user.Password == "" {
 		return &AuthError{Message: "user id, name and password are required"}
+	}
+	if user.TenantID == "" {
+		user.TenantID = "default"
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()

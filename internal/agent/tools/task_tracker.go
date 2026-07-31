@@ -59,15 +59,52 @@ func isAdminFromCtx(ctx context.Context) bool {
 	return false
 }
 
+// taskToMap converts a Task to a map with human-readable timestamps for LLM output.
+func taskToMap(t *task.Task) map[string]any {
+	m := map[string]any{
+		"id":          t.ID,
+		"subject":     t.Subject,
+		"description": t.Description,
+		"status":      t.Status,
+		"created_at":  formatTime(t.CreatedAt),
+		"updated_at":  formatTime(t.UpdatedAt),
+		"user_id":     t.UserID,
+	}
+	if t.Owner != "" {
+		m["owner"] = t.Owner
+	}
+	if t.ActiveForm != "" {
+		m["active_form"] = t.ActiveForm
+	}
+	if len(t.BlockedBy) > 0 {
+		m["blocked_by"] = t.BlockedBy
+	}
+	if len(t.Blocks) > 0 {
+		m["blocks"] = t.Blocks
+	}
+	return m
+}
+
 // TaskCreateTool 创建任务
 func TaskCreateTool(ctx context.Context, p TaskCreateParams) (string, error) {
 	if taskStore == nil {
 		return "任务存储未初始化", nil
 	}
+	metadata := map[string]any{}
+	if executionScope, ok := task.ExecutionScopeFromContext(ctx); ok {
+		metadata["thread_id"] = executionScope.ThreadID
+		if executionScope.ProjectID != "" {
+			metadata["project_id"] = executionScope.ProjectID
+		}
+		if executionScope.AgentID != "" {
+			metadata["agent_id"] = executionScope.AgentID
+		}
+	}
 	t := &task.Task{
 		Subject:     p.Subject,
 		Description: p.Description,
 		ActiveForm:  p.ActiveForm,
+		Metadata:    metadata,
 		UserID:      getUserIDFromCtx(ctx),
 	}
 	if err := taskStore.Create(ctx, t); err != nil {
@@ -90,7 +127,7 @@ func TaskGetTool(ctx context.Context, p TaskGetParams) (string, error) {
 	if !isAdminFromCtx(ctx) && t.UserID != userID {
 		return "无权访问该任务", nil
 	}
-	data, _ := json.MarshalIndent(t, "", "  ")
+	data, _ := json.MarshalIndent(taskToMap(t), "", "  ")
 	return string(data), nil
 }
 
@@ -103,7 +140,11 @@ func TaskListTool(ctx context.Context, _ TaskListParams) (string, error) {
 	if len(tasks) == 0 {
 		return "当前无任务", nil
 	}
-	data, _ := json.MarshalIndent(tasks, "", "  ")
+	out := make([]map[string]any, len(tasks))
+	for i, t := range tasks {
+		out[i] = taskToMap(t)
+	}
+	data, _ := json.MarshalIndent(out, "", "  ")
 	return string(data), nil
 }
 

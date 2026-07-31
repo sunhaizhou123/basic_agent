@@ -73,9 +73,9 @@ const (
 type ApprovalMode string
 
 const (
-	ApprovalModePlan       ApprovalMode = "plan"
+	ApprovalModePlan        ApprovalMode = "plan"
 	ApprovalModeAcceptEdits ApprovalMode = "accept_edits"
-	ApprovalModeAuto       ApprovalMode = "auto"
+	ApprovalModeAuto        ApprovalMode = "auto"
 )
 
 type approvalModeKey struct{}
@@ -346,6 +346,17 @@ func (e *ToolExecutor) Execute(ctx context.Context, call ToolExecutionCall, opti
 	switch evaluation.Decision {
 	case PermissionAllow:
 	case PermissionAsk:
+		if isBatchApprovedCall(ctx, identity.UserID, call.Name, canonicalArgs) {
+			break
+		}
+		if isBatchExecutionRequired(ctx) {
+			result.Error = &ToolError{
+				Code:    "batch_required",
+				Message: "请把同一用户请求中已经确定的全部修改操作合并到一次 batch_execute，不要逐项请求审批",
+			}
+			e.record(ctx, call, &result, started, canonicalArgs)
+			return result, nil
+		}
 		result.Metadata.Phase = "approval"
 		approvalErr := hitl.ConsumeApprovalCapability(ctx, hitl.ApprovalUse{
 			RunID:    hitl.GetRunID(ctx),
@@ -366,10 +377,11 @@ func (e *ToolExecutor) Execute(ctx context.Context, call ToolExecutionCall, opti
 				return result, nil
 			}
 			request := hitl.PendingApprovalRequest{
-				Description: formatApprovalDesc(call.Name, canonicalArgs),
-				ToolName:    call.Name,
-				ToolArgs:    canonicalArgs,
-				ToolCallID:  toolCallID,
+				Description:  formatApprovalDesc(call.Name, canonicalArgs),
+				Presentation: formatApprovalPresentation(call.Name, canonicalArgs),
+				ToolName:     call.Name,
+				ToolArgs:     canonicalArgs,
+				ToolCallID:   toolCallID,
 			}
 			if err := hitl.InterruptForToolApproval(ctx, request); err != nil {
 				logger.Debugf("[executor] InterruptForToolApproval failed: %v", err)
@@ -378,6 +390,11 @@ func (e *ToolExecutor) Execute(ctx context.Context, call ToolExecutionCall, opti
 			return ToolResult{}, errors.New("approval interrupt did not stop execution")
 		case hitl.IsTerminalApprovalError(approvalErr):
 			result.Error = &ToolError{Code: approvalErrorCode(approvalErr), Message: "tool approval was not valid"}
+			e.record(ctx, call, &result, started, canonicalArgs)
+			return result, nil
+		case errors.Is(approvalErr, hitl.ErrApprovalSuggested):
+			feedback := hitl.GetSuggestionFeedback(ctx)
+			result.Error = &ToolError{Code: "approval_suggested", Message: feedback}
 			e.record(ctx, call, &result, started, canonicalArgs)
 			return result, nil
 		default:
@@ -469,6 +486,8 @@ func approvalErrorCode(err error) string {
 	switch {
 	case errors.Is(err, hitl.ErrApprovalRejected):
 		return "approval_rejected"
+	case errors.Is(err, hitl.ErrApprovalSuggested):
+		return "approval_suggested"
 	case errors.Is(err, hitl.ErrApprovalExpired):
 		return "approval_expired"
 	case errors.Is(err, hitl.ErrApprovalConsumed):

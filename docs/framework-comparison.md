@@ -1,147 +1,190 @@
-# 三大 Agent 框架对比分析
+# LangGraph、LangGraph4j 与 Eino 对比
 
-> 模块 03 技术约束要求：设计说明文档须包含对 LangGraph、LangGraph4j、Eino 三种框架的对比分析。
+WPS 模块 03 要求设计文档比较三种主流 Agent 框架。本比较以架构能力为主，不把容易变化的版本号、市场案例或宣传性成熟度当作验收事实。
 
-## 概述
+## 总览
 
-| 维度 | LangGraph (Python) | LangGraph4j (Java) | Eino (Go) |
-|------|-------------------|---------------------|-----------|
-| 语言 | Python | Java | Go |
-| 维护方 | LangChain (OSS) | bsorrentino (社区) | 字节跳动 / CloudWeGo |
-| 当前版本 | 1.2.9 | 1.8.20 | v0.9.12 |
-| 成熟度 | 生产成熟（Uber/JP Morgan 在用） | 社区单人维护，API 可能变动 | 未到 1.0，API 可能变动 |
-| 核心范式 | 状态图 (Pregel/Beam) | LangGraph 的 Java 移植 | 强类型组件抽象 + Graph/Chain/Workflow |
-| 许可证 | MIT | Apache 2.0 | Apache 2.0 |
+| 维度 | LangGraph | LangGraph4j | Eino |
+|---|---|---|---|
+| 主要语言 | Python | Java | Go |
+| 核心抽象 | 状态图、节点、条件边 | Java 状态图 | Component、Graph/Chain/Workflow、ADK |
+| ReAct | 预构建 Agent 或条件图 | 条件图/Agent 封装 | ADK ChatModelAgent |
+| Tool | Python callable + Schema | Java Tool/注解 | Eino ToolInfo/InferTool |
+| 中断恢复 | interrupt + checkpointer | interrupt/resume + saver | compose.Interrupt + CheckPointStore |
+| 多 Agent | supervisor、handoff、subgraph | 状态图路由 | AgentTool、Supervisor |
+| 流式 | event/message stream | Java reactive/stream API | StreamReader |
+| 类型特征 | Python 动态类型，可配类型标注 | Java 泛型 | Go 静态类型与泛型 |
+| 身份/RBAC/ACL | 需应用自行实现 | 需应用自行实现 | 需应用自行实现 |
+| 长期 Memory | Store/应用扩展 | 应用扩展 | 应用自研 |
 
-## 编排模型对比
+## LangGraph
 
-### LangGraph — 状态图
+### 编排
 
-- **核心抽象**：`StateGraph`，节点是函数，边是条件路由
-- **状态管理**：通过 `State` 类型定义（TypedDict），每步读取和更新状态
-- **循环支持**：原生的条件边（`add_conditional_edges`），天然支持 ReAct 循环
-- **检查点**：内置 `MemorySaver` / `SqliteSaver`，支持 interrupt/resume
-- **人机协同**：`interrupt()` / `Command(resume=...)` 原语，支持中断后恢复
-- **子图**：子图作为节点嵌套，状态通过 key 映射传递
+LangGraph 以状态图为核心：节点读取/更新共享状态，普通边和条件边决定下一节点。循环、分支和子图都显式出现在图上。
 
-**优势**：生产成熟、社区活跃、文档完善、LangChain 生态集成
-**劣势**：Python 性能瓶颈、状态图抽象较重、调试复杂
+优点：
 
-### LangGraph4j — 状态图（Java 移植）
+- 状态转换清晰；
+- Python/LangChain 生态完整；
+- checkpointer、interrupt 和流式能力成熟；
+- 适合复杂、非线性的工作流。
 
-- **核心抽象**：与 LangGraph 对齐的 `StateGraph` API
-- **状态管理**：`AppState` 通过泛型或 Map 承载
-- **循环支持**：条件路由 `addConditionalEdge()`
-- **检查点**：`MemorySaver` / 持久化后端
-- **人机协同**：原语级 `interrupt()` / `resume()`
-- **与 LangChain4j 集成**：可复用 LangChain4j 的 ChatModel、Tool 等
+代价：
 
-**优势**：Java 企业生态、类型安全、与 Spring AI 集成
-**劣势**：社区单人维护、未到稳定语义、API 仍可能变动、文档不如原版完善
+- 状态模型和图结构需要额外设计；
+- 复杂图的调试和状态迁移成本较高；
+- Python 动态类型需要运行期校验补强。
 
-### Eino — 组件抽象 + ADK 智能体
+### ReAct
 
-- **核心抽象**：`Graph` / `Chain` / `Workflow` 三种编排方式 + `ChatModelAgent`（ADK）
-- **组件模型**：`Runnable` 接口，所有组件（ChatModel、Tool、Retriever）统一为 `Invoke` / `Stream`
-- **ReAct 循环**：ADK 的 `ChatModelAgent` 自动驱动 Reason-Act-Observe 循环
-- **Supervisor 模式**：`NewAgentTool` 将子 Agent 包装为工具，supervisor 通过工具调用路由
-- **检查点**：`CheckPointStore` 接口（`adk.CheckPointStore`），GOB 序列化
-- **人机协同**：`compose.Interrupt()` / `Runner.ResumeWithParams()` 实现中断/恢复
+可以使用预构建 Agent，也可以自己定义：
 
-**优势**：强类型、高性能、字节跳动内部验证、Go 并发模型
-**劣势**：未到 1.0、API 可能变动、社区较小、文档有限
+```text
+model -> tool node -> model -> END
+```
 
-## Agent Loop 对比
+MaxIterations 通常通过 recursion/step limit 或状态计数表达。
 
-| 能力 | LangGraph | LangGraph4j | Eino |
-|------|-----------|-------------|------|
-| ReAct 循环 | 通过条件边自环实现 | 同 LangGraph | `ChatModelAgent` 内置 |
-| MaxIterations | 手动在节点函数中检查 | 同 LangGraph | `MaxIterations` 配置 |
-| 工具结果回填 | 节点函数自行管理 | 同 LangGraph | ADK 自动序列化为 tool message |
-| 流式输出 | `astream_events` API | 异步流 | `StreamReader` 组件 |
-| 停止条件 | 终止节点 / 条件边返回 END | 同 LangGraph | 模型不再请求工具 / MaxIterations |
-| 循环驱动 | 开发者手动编排 | 同 LangGraph | ADK 自动驱动，开发者无需手动循环 |
+## LangGraph4j
 
-**关键差异**：LangGraph 系列需要开发者手动编排循环（条件边自环），而 Eino ADK 的 `ChatModelAgent` 自动驱动 ReAct 循环，开发者只需定义 Agent 配置（模型、工具、最大迭代数），框架自动完成"模型调用→工具执行→结果回灌→下一轮"的循环。
+LangGraph4j 将状态图思想带到 Java：
 
-## Tool 系统对比
+- `StateGraph` 和条件路由；
+- Java 泛型或 Map 状态；
+- Checkpoint/Saver；
+- 与 Java LLM 生态集成。
 
-| 能力 | LangGraph | LangGraph4j | Eino |
-|------|-----------|-------------|------|
-| 工具定义 | Python 函数 + `@tool` 装饰器 | Java 方法 + 注解 | `utils.InferTool` 自动推断 Schema |
-| 工具注册 | 传入 `ToolNode` 或 BindTools | 类似 LangGraph | `ToolRegistry` 注册表 |
-| 工具权限 | 无内置 ACL | 无内置 ACL | 无内置 ACL（需自研） |
-| 工具元信息 | 名称+描述+参数 Schema | 类似 | `ToolMeta`（ReadOnly/Destructive/HITLRequired） |
-| MCP 集成 | LangChain MCP Adapters | 无 | 通过 `internal/mcp` 适配 |
+优点：
 
-**关键差异**：三大框架均不提供工具级 ACL，这是本项目的核心自研内容。LangGraph 通过 Python 装饰器定义工具最便捷，Eino 通过 `utils.InferTool` 利用泛型自动生成 JSON Schema，兼顾了类型安全和开发效率。
+- 适合 Java/Spring 团队；
+- 静态类型和企业工程工具较强；
+- 可用图表达复杂业务状态。
 
-## 身份与权限对比
+代价：
 
-| 能力 | LangGraph | LangGraph4j | Eino |
-|------|-----------|-------------|------|
-| 用户认证 | 无内置 | 无内置 | 无内置 |
-| RBAC | 无内置 | 无内置 | 无内置 |
-| 工具 ACL | 无内置 | 无内置 | 无内置 |
-| 多用户隔离 | 无内置 | 无内置 | 无内置 |
-| 身份上下文 | 无内置 | 无内置 | 无内置 |
+- 社区和示例规模通常小于 Python 生态；
+- Java 泛型、异步和状态序列化使样板代码增加；
+- API 与生态仍需按项目实际版本核对。
 
-**结论**：三大框架均未提供身份与权限子系统，这是所有 Agent 框架的共同短板。本项目按作业要求自行实现了完整的认证→RBAC→ACL→多用户隔离链路。
+## Eino
 
-## 状态与记忆对比
+本项目使用 Eino 0.9.12。
 
-| 能力 | LangGraph | LangGraph4j | Eino |
-|------|-----------|-------------|------|
-| 短期状态 | `State` + `Checkpointer` | 同 LangGraph | `CheckPointStore` |
-| 长期记忆 | `Store` API (cross-thread) | 无 | 需自研 `MemoryStore` |
-| 中断恢复 | `interrupt()` / `Command(resume=)` | 同 LangGraph | `compose.Interrupt()` / `ResumeWithParams` |
-| 上下文压缩 | 无内置 | 无 | 需自研 `ctxmgr` |
+Eino 同时提供：
 
-**关键差异**：LangGraph 的 `Store` API 提供了跨线程的长期记忆，而 Eino 没有内置此能力。本项目自行实现了 `MemoryStore`（按 userId 隔离的 KV 存储），并通过两套独立抽象（`CheckpointStore` 结构级 + `MemoryStore` KV 级）满足作业要求。
+- ChatModel、Tool、Retriever 等组件接口；
+- Graph、Chain、Workflow；
+- ADK ChatModelAgent；
+- AgentTool；
+- compose.Interrupt；
+- CheckPointStore。
 
-## 人机协同对比
+优点：
+
+- 与本项目 Go 技术栈一致；
+- Tool Schema 和泛型结合；
+- ChatModelAgent 直接承担 ReAct 循环；
+- Go context、goroutine 和编译期类型检查适合服务端。
+
+代价：
+
+- 0.x API 仍可能变化；
+- 身份、RBAC、Tool ACL、长期 Memory、Web 审批都需项目自行实现；
+- interrupt 的节点重跑语义要求业务幂等和精确 Approval capability。
+
+## ReAct 对比
 
 | 能力 | LangGraph | LangGraph4j | Eino |
-|------|-----------|-------------|------|
-| 中断原语 | `interrupt()` | 同 LangGraph | `compose.Interrupt()` |
-| 恢复机制 | `Command(resume=...)` | 同 LangGraph | `Runner.ResumeWithParams()` |
-| 审批流程 | 需自研 | 需自研 | 需自研 |
-| 状态持久化 | `Checkpointer` | 同 | `adk.CheckPointStore` |
+|---|---|---|---|
+| 循环表达 | 条件图或预构建 Agent | 条件图 | ChatModelAgent |
+| Tool Result 回填 | Tool node/消息状态 | Tool node/消息状态 | ADK 自动组织 Tool message |
+| MaxIterations | recursion/step limit | 状态计数/限制 | `MaxIterations` |
+| 自定义状态 | 强 | 强 | Graph 强，ChatModelAgent 相对封装 |
+| 本项目适配 | 需要改用 Python | 需要改用 Java | 直接符合现有 Go 代码 |
 
-**关键差异**：三大框架都提供了中断/恢复原语，但审批流程（谁有权审批、如何验证身份）需要自研。本项目实现了完整的审批流水线：ReadOnly 工具跳过 → Admin 跳过 → 其余需审批，并验证审批者身份。
+## Tool 与权限
 
-## 上下文管理对比
+三种框架都能描述 Tool 名称、参数和执行函数，但都不能替代本作业的多用户安全边界：
+
+```text
+login Session
+  -> role
+  -> Tool ACL
+  -> operation permission
+  -> human approval
+  -> raw Tool
+```
+
+本项目在 Eino Tool 之外增加 `ToolMeta`、`ToolRegistry` 和 `ToolExecutor`。未知 Tool、Schema 错误、ACL deny、Approval reject 和执行错误都应形成可回填的结构化 ToolResult。
+
+## HITL
 
 | 能力 | LangGraph | LangGraph4j | Eino |
-|------|-----------|-------------|------|
-| 消息裁剪 | 无内置 | 无 | 需自研 `ctxmgr` |
-| Token 计数 | tiktoken（Python） | 无 | 需自研 `TokenCounter` |
-| 摘要压缩 | 无内置 | 无 | 需自研 `Summarizer` |
-| Tool 配对保护 | 无内置 | 无 | 需自研 `ensureToolPairing` |
+|---|---|---|---|
+| 中断 | `interrupt` | 框架中断原语 | `compose.Interrupt` |
+| 恢复 | resume command | resume/input | `Runner.ResumeWithParams` |
+| Checkpoint | checkpointer | saver/checkpointer | `CheckPointStore` |
+| 谁可审批 | 应用实现 | 应用实现 | 应用实现 |
+| 防重放 | 应用实现 | 应用实现 | 应用实现 |
 
-**关键差异**：上下文管理是所有框架的薄弱环节。LangGraph 可借助 Python 生态（tiktoken）做 Token 计数，但裁剪策略和摘要压缩仍需自研。本项目的 `ctxmgr` 包完整实现了消息数裁剪、Token 数裁剪、CJK/非CJK 分别估算、LLM 摘要压缩和 Tool 配对保护。
+框架提供“暂停和恢复”，不自动解决 owner、审批角色、参数绑定、过期和一次性消费。
 
-## 本项目选择 Eino 的理由
+## Context 与 Memory
 
-1. **语言选择**：作业要求从 Java/Python/Go 中选一门，本团队选择 Go
-2. **强类型安全**：Go 的编译时检查 + Eino 的泛型组件抽象，减少运行时错误
-3. **ADK 内置 ReAct**：`ChatModelAgent` 直接提供 ReAct 循环，无需手动实现条件边
-4. **Supervisor 模式**：`NewAgentTool` 天然支持 supervisor 中心路由
-5. **组件化设计**：`Runnable` 接口统一所有组件，便于组合和测试
-6. **高性能并发**：Go 的 goroutine 模型适合 Agent 的并发工具调用
-7. **字节跳动背书**：CloudWeGo 生态的企业级质量保障
+| 能力 | LangGraph | LangGraph4j | Eino |
+|---|---|---|---|
+| 会话状态 | Graph State | Graph State | Message/Graph State |
+| 短期持久化 | Checkpointer | Saver | CheckPointStore |
+| 长期事实 | Store/应用层 | 应用层 | 应用层 |
+| Token 裁剪 | 应用/生态组件 | 应用层 | 应用层 |
+| LLM 摘要 | 应用/预构建模式 | 应用层 | 应用层 |
 
-## 本项目需要自研的能力
+本项目必须自行实现：
 
-Eino 不提供的核心能力，本项目按作业要求自行实现：
+- 完整消息组裁剪；
+- ToolCallID 配对；
+- TokenCounter；
+- LLM 摘要；
+- owner-scoped CheckpointStore；
+- tenant/user-scoped 长期记忆 Service/Repository。
 
-| 能力 | 实现位置 | 说明 |
-|------|---------|------|
-| 工具级 ACL | `internal/agent/registry.go` (aclTool) | RBAC 角色权限 + 框架统一拦截 |
-| 人机协同审批 | `internal/hitl/` + hitlTool | 中断-审批-恢复流水线 |
-| 上下文管理 | `internal/ctxmgr/` | 消息裁剪 + Token 计数 + LLM 摘要 |
-| 短期记忆 | `internal/memory/` (CheckpointStore) | 按 threadId 隔离 |
-| 长期记忆 | `internal/memory/` (MemoryStore) | 按 userId 隔离 |
-| 多用户隔离 | `internal/auth/` (AuthContext) | 身份上下文沿调用链透传 |
-| 结果预算 | `internal/agent/` (budgetTool) | 工具结果截断 |
-| Web 前端 | `web/` | 登录/聊天/审批/记忆演示 |
+## Supervisor
+
+三种框架都可以表达中心路由：
+
+```text
+user -> supervisor -> specialist -> supervisor -> final
+```
+
+WPS 明确要求 2～3 个专业子 Agent。本项目扩展为 explorer、planner、implementation、test、reviewer、research 六个 Agent，支持并行多实例。
+
+## 选择 Eino
+
+本项目选择 Eino 的理由：
+
+1. WPS 允许 Go；
+2. 现有代码和团队工具链使用 Go；
+3. ADK 提供 ReAct、AgentTool 和 interrupt；
+4. Eino Tool/Model 接口便于 Provider 和 Fake 注入；
+5. 不需要维护第二套自研 Agent Loop。
+
+选择 Eino 不意味着直接获得：
+
+- 登录、Session、RBAC；
+- Tool ACL；
+- Approval 安全；
+- 多用户隔离；
+- Context 窗口；
+- 长期 Memory；
+- Web 页面。
+
+这些都是本项目需要交付和验证的自研部分。
+
+## 结论
+
+- Python 快速原型和复杂状态图：LangGraph 更自然。
+- Java 企业栈：LangGraph4j 更贴近语言和部署环境。
+- 当前 Go 项目：Eino 与现有实现最匹配。
+
+框架选择只解决编排基础，不能替代 WPS 五模块的应用实现和安全验收。

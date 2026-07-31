@@ -2,7 +2,10 @@
 .env
 
 # SQLite 数据库
-data/
+data/*.db
+data/*.db-shm
+data/*.db-wal
+data/*.bak
 
 # Go 编译产物
 /bin/

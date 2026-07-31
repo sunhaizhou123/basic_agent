@@ -7,14 +7,67 @@ import (
 	"github.com/cloudwego/eino/schema"
 )
 
-var (
-	ErrInvalidTokenBudget     = errors.New("token budget must not be negative")
-	ErrFixedContextOverBudget = errors.New("fixed system context exceeds token budget")
-)
+type TrimStats struct {
+	RemovedMessages int
+	RemovedTokens   int
+}
 
-// TrimByTokenCount 保留最近 maxTokens 个 token
-// system 消息永久保留，tool_call 与 tool 结果配对不拆散
-// 无论是否超限，始终调用 ensureToolPairing 清理孤立的 tool 消息
+type contextMessage struct {
+	Message *schema.Message
+	Tokens  int
+	Pinned  bool
+}
+
+func prepareContextMessages(messages []*schema.Message, pinnedPrefixMessages int) ([]contextMessage, int) {
+	items := make([]contextMessage, 0, len(messages))
+	dropped := 0
+	for index, message := range messages {
+		if message == nil || !validMessageRole(message.Role) {
+			dropped++
+			continue
+		}
+		items = append(items, contextMessage{
+			Message: cloneMessage(message),
+			Pinned:  index < pinnedPrefixMessages,
+		})
+	}
+	return items, dropped
+}
+
+func validMessageRole(role schema.RoleType) bool {
+	switch role {
+	case schema.System, schema.User, schema.Assistant, schema.Tool:
+		return true
+	default:
+		return false
+	}
+}
+
+func countContextMessageTokens(items []contextMessage, counter TokenCounter) error {
+	for index := range items {
+		tokens, err := counter.CountMessage(items[index].Message)
+		if err != nil {
+			return fmt.Errorf("count message %d: %w", index, err)
+		}
+		items[index].Tokens = tokens
+	}
+	return nil
+}
+
+func flattenContextMessages(items []contextMessage) []*schema.Message {
+	messages := make([]*schema.Message, 0, len(items))
+	for _, item := range items {
+		messages = append(messages, item.Message)
+	}
+	return messages
+}
+
+func isFixedContextMessage(item contextMessage) bool {
+	return item.Pinned || item.Message.Role == schema.System
+}
+
+// TrimByTokenCount is the compatibility hard-trim entry point. It trims
+// individual messages and keeps system messages.
 func TrimByTokenCount(messages []*schema.Message, maxTokens int, counter TokenCounter) ([]*schema.Message, error) {
 	if counter == nil {
 		return nil, errors.New("token counter is required")
@@ -22,53 +75,90 @@ func TrimByTokenCount(messages []*schema.Message, maxTokens int, counter TokenCo
 	if maxTokens < 0 {
 		return nil, ErrInvalidTokenBudget
 	}
-
-	// 分离 system 消息
-	var systemMsgs, otherMsgs []*schema.Message
-	for _, m := range messages {
-		if m.Role == schema.System {
-			systemMsgs = append(systemMsgs, m)
-		} else {
-			otherMsgs = append(otherMsgs, m)
-		}
+	items, _ := prepareContextMessages(messages, 0)
+	if err := countContextMessageTokens(items, counter); err != nil {
+		return nil, err
 	}
-
-	systemTokens, err := counter.CountMessages(systemMsgs)
+	trimmed, _, err := trimMessagesByTokenLimit(items, maxTokens)
 	if err != nil {
 		return nil, err
 	}
-	if systemTokens > maxTokens {
-		return nil, fmt.Errorf("%w: fixed=%d budget=%d", ErrFixedContextOverBudget, systemTokens, maxTokens)
-	}
-	available := maxTokens - systemTokens
+	return flattenContextMessages(trimmed), nil
+}
 
-	// 仅超限时才裁剪
-	otherMsgs = ensureToolPairing(otherMsgs)
-	otherTokens, err := counter.CountMessages(otherMsgs)
-	if err != nil {
-		return nil, err
+func trimMessagesByTokenLimit(items []contextMessage, maxTokens int) ([]contextMessage, TrimStats, error) {
+	if maxTokens < 0 {
+		return nil, TrimStats{}, ErrInvalidTokenBudget
 	}
-	if otherTokens > available {
-		// 从尾部逐步加入消息直到达到 token 限制
-		groups := groupMessagesForTrim(otherMsgs)
-		selected := make([][]*schema.Message, 0, len(groups))
-		tokenCount := 0
-		for i := len(groups) - 1; i >= 0; i-- {
-			n, err := counter.CountMessages(groups[i])
-			if err != nil {
-				return nil, err
-			}
-			if tokenCount+n > available {
-				break
-			}
-			tokenCount += n
-			selected = append([][]*schema.Message{groups[i]}, selected...)
+	if len(items) == 0 {
+		return items, TrimStats{}, nil
+	}
+
+	selected := make([]bool, len(items))
+	fixedTokens := 0
+	for index, item := range items {
+		if isFixedContextMessage(item) {
+			selected[index] = true
+			fixedTokens += item.Tokens
 		}
-		otherMsgs = flattenMessageGroups(selected)
+	}
+	if fixedTokens > maxTokens {
+		return nil, TrimStats{}, fmt.Errorf("%w: fixed=%d budget=%d", ErrFixedContextOverBudget, fixedTokens, maxTokens)
 	}
 
-	// 始终确保 tool_call 和 tool 配对不拆散（即使未超限也可能存在孤立消息）
-	otherMsgs = ensureToolPairing(otherMsgs)
+	latest := latestOrdinaryMessageIndex(items)
+	used := fixedTokens
+	if latest >= 0 {
+		if used+items[latest].Tokens > maxTokens {
+			return nil, TrimStats{}, fmt.Errorf("%w: latest=%d fixed=%d budget=%d", ErrLatestMessageOverBudget, items[latest].Tokens, fixedTokens, maxTokens)
+		}
+		selected[latest] = true
+		used += items[latest].Tokens
+	}
 
-	return append(systemMsgs, otherMsgs...), nil
+	for index := latest - 1; index >= 0; index-- {
+		if !isSummaryMessage(items[index].Message) {
+			continue
+		}
+		if used+items[index].Tokens <= maxTokens {
+			selected[index] = true
+			used += items[index].Tokens
+		}
+		break
+	}
+	for index := latest - 1; index >= 0; index-- {
+		if selected[index] || isFixedContextMessage(items[index]) {
+			continue
+		}
+		if used+items[index].Tokens > maxTokens {
+			break
+		}
+		selected[index] = true
+		used += items[index].Tokens
+	}
+
+	return selectContextMessages(items, selected)
+}
+
+func latestOrdinaryMessageIndex(items []contextMessage) int {
+	for index := len(items) - 1; index >= 0; index-- {
+		if !isFixedContextMessage(items[index]) {
+			return index
+		}
+	}
+	return -1
+}
+
+func selectContextMessages(items []contextMessage, selected []bool) ([]contextMessage, TrimStats, error) {
+	result := make([]contextMessage, 0, len(items))
+	stats := TrimStats{}
+	for index, item := range items {
+		if selected[index] {
+			result = append(result, item)
+			continue
+		}
+		stats.RemovedMessages++
+		stats.RemovedTokens += item.Tokens
+	}
+	return result, stats, nil
 }

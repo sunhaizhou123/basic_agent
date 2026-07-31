@@ -3,9 +3,15 @@ package skill
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/cloudwego/eino/components/tool"
+)
+
+const (
+	SourceBundled = "bundled"
+	SourceProject = "project"
 )
 
 // Spec 技能定义
@@ -15,6 +21,26 @@ type Spec struct {
 	Description  string   // 给 LLM 看的描述
 	SystemPrompt string   // 技能专用的系统提示词
 	ToolNames    []string // 可用工具子集（空=全部）
+	WhenToUse    string   // 自动调用提示，描述何时使用该技能（可选）
+	Source       string   // 来源："bundled"（内置）/ "project"（项目自定义）（可选）
+}
+
+// AgentToolName returns the delegation tool name for a Skill. Only embedded
+// bundled Skills keep the public <name>_skill namespace. Project-defined
+// Skills use a separate namespace so a same-name override cannot inherit the
+// visitor permission granted to a bundled Skill.
+func AgentToolName(spec *Spec) string {
+	if spec == nil {
+		return ""
+	}
+	name := strings.TrimSpace(spec.Name)
+	if name == "" {
+		return ""
+	}
+	if spec.Source == SourceBundled {
+		return name + "_skill"
+	}
+	return "project_" + name + "_skill"
 }
 
 // Registry 技能注册中心

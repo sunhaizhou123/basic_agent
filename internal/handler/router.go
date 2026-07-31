@@ -80,14 +80,22 @@ func SetupRouter(
 		authorized.GET("/hitl/pending", hitlHandler.Pending)
 		authorized.POST("/hitl/approve/:runId", hitlHandler.Approve)
 		authorized.POST("/hitl/reject/:runId", hitlHandler.Reject)
+		authorized.POST("/hitl/suggest/:runId", hitlHandler.Suggest)
 		authorized.GET("/hitl/status/:runId", hitlHandler.Status)
 
-		// 记忆（包含偏好管理）
-		authorized.GET("/memory/:userId", memoryHandler.GetMemory)
-		authorized.POST("/memory/:userId", memoryHandler.PutMemory)
-		authorized.POST("/memory/:userId/preferences/parse", memoryHandler.ParsePreferences)
-		authorized.PUT("/memory/:userId/preferences", memoryHandler.PutPreferences)
-		authorized.DELETE("/memory/:userId/preferences/:category", memoryHandler.DeletePreference)
+		// 统一长期记忆
+		authorized.GET("/memories", memoryHandler.ListLongTermMemories)
+		authorized.POST("/memories", memoryHandler.CreateLongTermMemory)
+		authorized.POST("/memories/preferences/parse", memoryHandler.ParsePreferences)
+		authorized.GET("/memories/:id", memoryHandler.ShowLongTermMemory)
+		authorized.DELETE("/memories/:id", memoryHandler.DeleteLongTermMemory)
+		authorized.PATCH("/memories/:id", memoryHandler.PatchLongTermMemory)
+		authorized.POST("/memories/extract", memoryHandler.ExtractLongTermMemory)
+		authorized.POST("/memories/consolidate", memoryHandler.ConsolidateLongTermMemory)
+		authorized.GET("/memory-settings", memoryHandler.GetMemorySettings)
+		authorized.PATCH("/memory-settings", memoryHandler.PatchMemorySettings)
+		authorized.GET("/memory-status", memoryHandler.MemoryStatus)
+		admin.POST("/memories/cleanup", memoryHandler.CleanupLongTermMemory)
 
 		// 工具
 		authorized.GET("/tools", toolHandler.ListTools)

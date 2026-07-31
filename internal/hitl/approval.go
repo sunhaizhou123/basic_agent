@@ -17,11 +17,12 @@ import (
 )
 
 const (
-	ApprovalStatusPending  = "pending"
-	ApprovalStatusApproved = "approved"
-	ApprovalStatusRejected = "rejected"
-	ApprovalStatusConsumed = "consumed"
-	ApprovalStatusExpired  = "expired"
+	ApprovalStatusPending   = "pending"
+	ApprovalStatusApproved  = "approved"
+	ApprovalStatusRejected  = "rejected"
+	ApprovalStatusSuggested = "suggested"
+	ApprovalStatusConsumed  = "consumed"
+	ApprovalStatusExpired   = "expired"
 
 	DefaultApprovalTTL = 15 * time.Minute
 )
@@ -35,6 +36,7 @@ var (
 	ErrApprovalExpired      = errors.New("approval expired")
 	ErrApprovalConsumed     = errors.New("approval capability already consumed")
 	ErrApprovalMismatch     = errors.New("approval capability does not match tool call")
+	ErrApprovalSuggested    = errors.New("approval suggested with feedback")
 )
 
 // CallerIdentity is the immutable identity of the caller that initiated a run.
@@ -53,24 +55,25 @@ func (i CallerIdentity) valid() bool {
 // InterruptPayload is the persisted approval record. UserID remains as a
 // backwards-compatible JSON field; OwnerID is the authoritative owner.
 type InterruptPayload struct {
-	ApprovalID     string         `json:"approval_id"`
-	RunID          string         `json:"run_id"`
-	OwnerID        string         `json:"owner_id"`
-	UserID         string         `json:"user_id,omitempty"`
-	OriginalCaller CallerIdentity `json:"original_caller"`
-	ThreadID       string         `json:"thread_id"`
-	InterruptID    string         `json:"interrupt_id"`
-	ToolCallID     string         `json:"tool_call_id,omitempty"`
-	Question       string         `json:"question"`
-	ToolName       string         `json:"tool_name"`
-	ToolArgs       string         `json:"tool_args"`
-	Status         string         `json:"status"`
-	Reason         string         `json:"reason,omitempty"`
-	DecisionBy     CallerIdentity `json:"decision_by,omitempty"`
-	CreatedAt      int64          `json:"created_at"`
-	ExpiresAt      int64          `json:"expires_at"`
-	DecisionAt     int64          `json:"decision_at,omitempty"`
-	ConsumedAt     int64          `json:"consumed_at,omitempty"`
+	ApprovalID     string               `json:"approval_id"`
+	RunID          string               `json:"run_id"`
+	OwnerID        string               `json:"owner_id"`
+	UserID         string               `json:"user_id,omitempty"`
+	OriginalCaller CallerIdentity       `json:"original_caller"`
+	ThreadID       string               `json:"thread_id"`
+	InterruptID    string               `json:"interrupt_id"`
+	ToolCallID     string               `json:"tool_call_id,omitempty"`
+	Question       string               `json:"question"`
+	Presentation   ApprovalPresentation `json:"presentation"`
+	ToolName       string               `json:"tool_name"`
+	ToolArgs       string               `json:"tool_args"`
+	Status         string               `json:"status"`
+	Reason         string               `json:"reason,omitempty"`
+	DecisionBy     CallerIdentity       `json:"decision_by,omitempty"`
+	CreatedAt      int64                `json:"created_at"`
+	ExpiresAt      int64                `json:"expires_at"`
+	DecisionAt     int64                `json:"decision_at,omitempty"`
+	ConsumedAt     int64                `json:"consumed_at,omitempty"`
 
 	// ApprovalMode is the execution-wide permission override active when this
 	// interrupt was created. It is carried into the resume context so the
@@ -338,6 +341,7 @@ type ApprovalStore interface {
 	ListPendingByUser(ctx context.Context, userID string) []*InterruptPayload
 	Approve(ctx context.Context, decision ApprovalDecision) (*ApprovalCapability, error)
 	Reject(ctx context.Context, decision ApprovalDecision) (*InterruptPayload, error)
+	Suggest(ctx context.Context, decision ApprovalDecision) (*InterruptPayload, error)
 }
 
 // InMemoryApprovalStore is deterministic and suitable for tests.
@@ -489,6 +493,41 @@ func (a *InMemoryApprovalStore) Reject(ctx context.Context, decision ApprovalDec
 		return nil, ErrApprovalMismatch
 	}
 	payload.Status = ApprovalStatusRejected
+	payload.Reason = decision.Reason
+	payload.DecisionBy = decision.Decider
+	payload.DecisionAt = now.Unix()
+	payload.capabilityHash = ""
+	if err := a.persistLocked(ctx, payload); err != nil {
+		return nil, err
+	}
+	return clonePayload(payload), nil
+}
+
+// Suggest transitions an approval from pending to suggested (soft rejection
+// with feedback). The agent will see the feedback and can re-plan.
+func (a *InMemoryApprovalStore) Suggest(ctx context.Context, decision ApprovalDecision) (*InterruptPayload, error) {
+	if err := decision.validate(); err != nil {
+		return nil, err
+	}
+	now := decision.decisionTime()
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	payload, err := a.loadLocked(ctx, decision.approvalID())
+	if err != nil {
+		return nil, err
+	}
+	if err := validatePendingDecision(payload, now); err != nil {
+		if errors.Is(err, ErrApprovalExpired) && payload != nil && payload.Status == ApprovalStatusPending {
+			payload.Status = ApprovalStatusExpired
+			_ = a.persistLocked(ctx, payload)
+		}
+		return nil, err
+	}
+	if payload.EffectiveOwnerID() != decision.ExpectedOwnerID {
+		return nil, ErrApprovalMismatch
+	}
+	payload.Status = ApprovalStatusSuggested
 	payload.Reason = decision.Reason
 	payload.DecisionBy = decision.Decider
 	payload.DecisionAt = now.Unix()

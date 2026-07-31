@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>奶包</title>
-    <link rel="stylesheet" href="/web/style.css?v=15">
+    <link rel="stylesheet" href="/web/style.css?v=16">
 </head>
 <body>
     <!-- 登录页 -->
@@ -94,7 +94,7 @@
                     </div>
                     <div class="mode-bar" id="mode-bar">
                         <button class="mode-btn" data-mode="plan" onclick="setMode('plan')" title="只做计划，不修改代码">plan mode</button>
-                        <button class="mode-btn" data-mode="accept_edits" onclick="setMode('accept_edits')" title="每步修改都需审批">accept edits</button>
+                        <button class="mode-btn" data-mode="accept_edits" onclick="setMode('accept_edits')" title="同一批文件修改合并为一次审批；额外命令或高风险操作仍需单独审批">accept edits</button>
                         <button class="mode-btn" data-mode="auto" onclick="setMode('auto')" title="所有操作直接执行">auto mode</button>
                     </div>
                     <div class="input-row" id="input-row">
@@ -148,10 +148,15 @@
                 </div>
 
                 <!-- 其他记忆 -->
-                <div class="other-mem-section" id="other-mem-section" style="display:none">
+                <div class="other-mem-section" id="other-mem-section">
                     <h3>其他记忆</h3>
                     <div class="memory-grid" id="memory-list-other"></div>
                     <div class="memory-form">
+                        <select id="mem-category" aria-label="记忆类别">
+                            <option value="fact">事实</option>
+                            <option value="habit">习惯</option>
+                            <option value="history">历史</option>
+                        </select>
                         <input type="text" id="mem-key" placeholder="键">
                         <input type="text" id="mem-value" placeholder="值">
                         <button onclick="saveMemory()" class="btn-primary-sm">保存</button>
@@ -202,6 +207,6 @@
         </div>
     </div>
 
-    <script src="/web/app.js?v=14"></script>
+    <script src="/web/app.js?v=17"></script>
 </body>
 </html>

@@ -29,13 +29,13 @@ func (s *SQLiteUserStore) seedDefaults() {
 	adminHash, _ := HashPassword("admin123")
 	visitorHash, _ := HashPassword("visitor123")
 	defaults := []*User{
-		{ID: "1", Name: "admin", Password: adminHash, Role: "admin"},
-		{ID: "2", Name: "visitor", Password: visitorHash, Role: "visitor"},
+		{TenantID: "default", ID: "1", Name: "admin", Password: adminHash, Role: "admin"},
+		{TenantID: "default", ID: "2", Name: "visitor", Password: visitorHash, Role: "visitor"},
 	}
 	for _, u := range defaults {
 		_, _ = s.db.Exec(
-			"INSERT OR IGNORE INTO users (id, name, password, role) VALUES (?, ?, ?, ?)",
-			u.ID, u.Name, u.Password, u.Role,
+			"INSERT OR IGNORE INTO users (id, name, password, role, tenant_id) VALUES (?, ?, ?, ?, ?)",
+			u.ID, u.Name, u.Password, u.Role, u.TenantID,
 		)
 	}
 }
@@ -43,9 +43,9 @@ func (s *SQLiteUserStore) seedDefaults() {
 func (s *SQLiteUserStore) GetByName(ctx context.Context, name string) (*User, error) {
 	var u User
 	err := s.db.QueryRowContext(ctx,
-		"SELECT id, name, password, role FROM users WHERE name = ?",
+		"SELECT tenant_id, id, name, password, role FROM users WHERE name = ?",
 		name,
-	).Scan(&u.ID, &u.Name, &u.Password, &u.Role)
+	).Scan(&u.TenantID, &u.ID, &u.Name, &u.Password, &u.Role)
 	if err == sql.ErrNoRows {
 		return nil, &AuthError{Message: "用户不存在"}
 	}
@@ -56,7 +56,7 @@ func (s *SQLiteUserStore) GetByName(ctx context.Context, name string) (*User, er
 }
 
 func (s *SQLiteUserStore) List(ctx context.Context) []*User {
-	rows, err := s.db.QueryContext(ctx, "SELECT id, name, password, role FROM users")
+	rows, err := s.db.QueryContext(ctx, "SELECT tenant_id, id, name, password, role FROM users")
 	if err != nil {
 		return nil
 	}
@@ -64,7 +64,7 @@ func (s *SQLiteUserStore) List(ctx context.Context) []*User {
 	var result []*User
 	for rows.Next() {
 		var u User
-		if err := rows.Scan(&u.ID, &u.Name, &u.Password, &u.Role); err == nil {
+		if err := rows.Scan(&u.TenantID, &u.ID, &u.Name, &u.Password, &u.Role); err == nil {
 			result = append(result, &u)
 		}
 	}
@@ -78,9 +78,12 @@ func (s *SQLiteUserStore) Create(ctx context.Context, user *User) error {
 	if err := validateRole(user.Role); err != nil {
 		return err
 	}
+	if user.TenantID == "" {
+		user.TenantID = "default"
+	}
 	_, err := s.db.ExecContext(ctx,
-		"INSERT INTO users (id, name, password, role) VALUES (?, ?, ?, ?)",
-		user.ID, user.Name, user.Password, user.Role,
+		"INSERT INTO users (id, name, password, role, tenant_id) VALUES (?, ?, ?, ?, ?)",
+		user.ID, user.Name, user.Password, user.Role, user.TenantID,
 	)
 	if err != nil {
 		return fmt.Errorf("创建用户失败: %w", err)
