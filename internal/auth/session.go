@@ -25,6 +25,11 @@ type SessionStore interface {
 	Get(ctx context.Context, sessionID string) (*Session, error)
 	// Delete 删除会话
 	Delete(ctx context.Context, sessionID string) error
+	// DeleteByUser 删除指定用户的所有会话（角色变更时强制重新认证）
+	DeleteByUser(ctx context.Context, userID string) error
+	// DeleteByUserExcept 删除指定用户除 keepSessionID 外的所有会话
+	// （自身角色变更时保留当前会话，使前端能立即以新角色继续工作）
+	DeleteByUserExcept(ctx context.Context, userID string, keepSessionID string) error
 }
 
 // InMemorySessionStore 内存版默认实现
@@ -95,6 +100,28 @@ func (s *InMemorySessionStore) Get(_ context.Context, sessionID string) (*Sessio
 
 func (s *InMemorySessionStore) Delete(_ context.Context, sessionID string) error {
 	s.sessions.Delete(sessionID)
+	return nil
+}
+
+// DeleteByUser 删除指定用户的所有会话。角色变更后调用，强制该用户重新登录。
+func (s *InMemorySessionStore) DeleteByUser(_ context.Context, userID string) error {
+	s.sessions.Range(func(key, value any) bool {
+		if sess, ok := value.(*Session); ok && sess.UserID == userID {
+			s.sessions.Delete(key)
+		}
+		return true
+	})
+	return nil
+}
+
+// DeleteByUserExcept 删除指定用户除 keepSessionID 外的所有会话。
+func (s *InMemorySessionStore) DeleteByUserExcept(_ context.Context, userID string, keepSessionID string) error {
+	s.sessions.Range(func(key, value any) bool {
+		if sess, ok := value.(*Session); ok && sess.UserID == userID && sess.ID != keepSessionID {
+			s.sessions.Delete(key)
+		}
+		return true
+	})
 	return nil
 }
 

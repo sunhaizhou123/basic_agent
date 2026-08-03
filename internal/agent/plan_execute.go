@@ -317,7 +317,7 @@ func (e *ToolExecutor) executePlan(
 	// Execute levels
 	result.Metadata.Phase = "execute"
 	completedSteps := make(map[string]string) // stepID -> result summary
-	failedSteps := make(map[string]bool)       // stepID -> true if failed
+	failedSteps := make(map[string]bool)      // stepID -> true if failed
 	allStepResults := make([]PlanStepResult, 0, len(preparedSteps))
 
 	// Build stepID -> preparedStep lookup for execution
@@ -465,6 +465,18 @@ func executePlanLevel(
 				toolName:      s.ToolName,
 				canonicalArgs: canonicalArgs,
 			})
+			if deadline, ok := ctx.Deadline(); ok {
+				remaining := time.Until(deadline)
+				if remaining > 0 {
+					stepTimeout := remaining / 2 // Use half the remaining time for this step
+					if stepTimeout < 30*time.Second {
+						stepTimeout = 30 * time.Second
+					}
+					var cancel context.CancelFunc
+					stepCtx, cancel = context.WithTimeout(stepCtx, stepTimeout)
+					defer cancel()
+				}
+			}
 			execResult, err := executor.Execute(stepCtx, ToolExecutionCall{
 				Name:      s.ToolName,
 				Arguments: canonicalArgs,
@@ -491,10 +503,10 @@ func executePlanLevel(
 					contentPreview = string(runes[:200]) + "…"
 				}
 				cb("plan_step_completed", map[string]any{
-					"step_id":        s.ID,
-					"tool_name":      s.ToolName,
-					"level":          levelIdx,
-					"status":         sr.Status,
+					"step_id":         s.ID,
+					"tool_name":       s.ToolName,
+					"level":           levelIdx,
+					"status":          sr.Status,
 					"content_preview": contentPreview,
 				})
 			}
@@ -569,6 +581,9 @@ func (e *ToolExecutor) preflightPlan(
 		canonicalArgs, err := validateToolArguments(info, string(rawArgs))
 		if err != nil {
 			return "", nil, nil, false, fmt.Errorf("步骤 %q 参数无效: %w", step.ID, err)
+		}
+		if err := e.validateToolPaths(ctx, name, canonicalArgs); err != nil {
+			return "", nil, nil, false, fmt.Errorf("步骤 %q 路径校验失败: %w", step.ID, err)
 		}
 		duplicateKey := name + "\x00" + canonicalArgs
 		if _, duplicate := seen[duplicateKey]; duplicate {

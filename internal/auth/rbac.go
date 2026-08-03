@@ -42,41 +42,81 @@ type User struct {
 	Role     string `json:"role"`
 }
 
+// ToolMetaBrief is the subset of agent.ToolMeta needed for ACL decisions.
+// Defined here to avoid importing agent (preserving dependency direction).
+type ToolMetaBrief struct {
+	ReadOnly      bool
+	SafeWrite     bool
+	Destructive   bool
+	HITLRequired  bool
+	HITLAdminSkip bool
+	Delegation    bool
+}
+
+// ToolMetaProvider supplies tool metadata for ACL decisions.
+// When available, ACLInterceptor derives role access from ToolMeta flags
+// instead of the static rolePermissions map.
+type ToolMetaProvider interface {
+	GetToolMetaBrief(toolName string) (ToolMetaBrief, bool)
+}
+
+// HasPermissionForMeta derives role access from ToolMeta flags.
+// This replaces the static rolePermissions map for tools that have
+// registered metadata.
+func HasPermissionForMeta(role string, meta ToolMetaBrief) bool {
+	if role == RoleAdmin {
+		return true
+	}
+	if role != RoleVisitor {
+		return false
+	}
+	// Visitor rules derived from ToolMeta:
+	if meta.ReadOnly {
+		return true
+	}
+	if meta.SafeWrite {
+		return true
+	}
+	if meta.Delegation {
+		return true
+	}
+	if meta.Destructive && meta.HITLRequired {
+		return false // admin-only
+	}
+	if meta.Destructive && meta.HITLAdminSkip {
+		return true // allowed with HITL
+	}
+	if meta.HITLAdminSkip {
+		return true // allowed with HITL
+	}
+	return false
+}
+
 // rolePermissions 角色权限映射：角色 → 可调用工具列表。
 //
-// 两级角色设计：
-//   - admin:   通配符 "*" — 全部工具可用。仅有一个预置账号 admin/admin123。
-//   - visitor: 可使用显式列出的普通工具、owner-scoped 个人数据工具和内置技能；
-//     不在 allowlist 中的新增能力默认拒绝。文件与 shell 另有路径及意图防护。
+// 现代权限架构分为两层：
 //
-// 所有主动注册的账号默认为 visitor。admin 不可通过注册创建，只能通过创建用户 API 由已有 admin 操作。
+//  1. ToolMeta 驱动层（优先）：具有 ToolMeta 的工具（read/write/bash/glob 等）由
+//     ACLInterceptor 从 ToolMeta 标志位推导权限，不依赖此映射表。当
+//     ToolMetaProvider 可用时，ACLInterceptor 优先使用 ToolMeta 推导。
+//
+//  2. 静态映射层（兜底）：仅保留动态注册的、无 ToolMeta 的工具。
+//     - Supervisor 编排工具（batch_execute, plan_execute）在运行时动态注册
+//     - 子 Agent（explorer_agent* 等）注册为 delegation 工具，Delegation=true
+//
+// 注意：Skill（diagnose/memory/research/schedule/workspace）不再作为独立子 Agent
+// 注册。Skill 是上下文注入机制，其 SystemPrompt 由 Supervisor 传给已有子 Agent，
+// 不生成新的 delegation 工具，因此无需在此映射表中出现。旧版的 xxx_skill 条目
+// 已移除。Skill 中声明的 allowed-tools 仅作为指令约束，由 Supervisor prompt
+// 和子 Agent 的 LLM 遵循能力保障，不参与 RBAC 权限决策。
 var rolePermissions = map[string][]string{
 	RoleAdmin: {"*"},
 	RoleVisitor: {
-		// 普通只读与工作区能力；写入和命令仍需经过 ApprovalMode、路径及意图防护。
-		"get_weather", "calculator", "read", "glob", "grep",
-		"code_search", "memory_search",
-		"web_search", "web_fetch",
-		"write", "batch_write", "edit", "notebook_edit", "bash",
-		// 当前登录用户自己的偏好、记忆和历史。
-		"save_preference", "list_preference", "save_memory", "recall_memory",
-		"list_threads", "get_thread_history",
-		// 用户交互、任务、定时任务和工作树。
-		"ask_user_question", "enter_plan_mode", "exit_plan_mode",
-		"task_create", "task_get", "task_list", "task_update", "task_output", "task_stop",
-		"cron_create", "cron_delete", "cron_list",
-		"enter_worktree", "exit_worktree",
-		// Supervisor 编排工具：批量打包审批、依赖感知执行计划。
-		// 内部每个操作仍走完整 Executor 管线（ACL → permission → approval → audit）。
+		// Supervisor 编排工具（由 Supervisor 运行时动态注册，无 ToolMeta）
 		"batch_execute", "plan_execute",
-			// 内置文档连接和专业子 Agent。
-			"mcp_dingtalk", "mcp_wps",
+		// 专业子 Agent（动态注册为 delegation 工具，ToolMeta.Delegation=true）
 		"explorer_agent*", "planner_agent*", "implementation_agent*",
 		"reviewer_agent*", "research_agent*",
-		// 当前内置 Skill 注册表。项目自定义 Skill 不自动放行；新增内置 Skill
-		// 必须显式加入，并由回归测试校验此列表与 bundled registry 一致。
-		"diagnose_skill", "memory_skill", "research_skill",
-		"schedule_skill", "workspace_skill", "wps_skill",
 	},
 }
 
@@ -147,6 +187,7 @@ func CheckPassword(password, hash string) bool {
 // UserStore 用户存储抽象接口
 type UserStore interface {
 	GetByName(ctx context.Context, name string) (*User, error)
+	GetByID(ctx context.Context, id string) (*User, error)
 	List(ctx context.Context) []*User
 	Create(ctx context.Context, user *User) error
 	UpdateRole(ctx context.Context, userID string, role string) error
@@ -154,7 +195,7 @@ type UserStore interface {
 
 // InMemoryUserStore 内存版用户存储
 type InMemoryUserStore struct {
-	mu    sync.Mutex
+	mu    sync.RWMutex
 	users sync.Map
 }
 
@@ -170,6 +211,8 @@ func NewInMemoryUserStore() *InMemoryUserStore {
 }
 
 func (s *InMemoryUserStore) GetByName(_ context.Context, name string) (*User, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	v, ok := s.users.Load(name)
 	if !ok {
 		return nil, &AuthError{Message: "用户不存在"}
@@ -178,7 +221,28 @@ func (s *InMemoryUserStore) GetByName(_ context.Context, name string) (*User, er
 	return &user, nil
 }
 
+func (s *InMemoryUserStore) GetByID(_ context.Context, id string) (*User, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var found *User
+	s.users.Range(func(_, v any) bool {
+		u := v.(*User)
+		if u.ID == id {
+			cloned := *u
+			found = &cloned
+			return false
+		}
+		return true
+	})
+	if found == nil {
+		return nil, &AuthError{Message: "用户不存在"}
+	}
+	return found, nil
+}
+
 func (s *InMemoryUserStore) List(_ context.Context) []*User {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	var result []*User
 	s.users.Range(func(_, v any) bool {
 		user := *v.(*User)
@@ -203,8 +267,8 @@ func (s *InMemoryUserStore) Create(_ context.Context, user *User) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	copy := *user
-	if _, loaded := s.users.LoadOrStore(user.Name, &copy); loaded {
+	cloned := *user
+	if _, loaded := s.users.LoadOrStore(user.Name, &cloned); loaded {
 		return &AuthError{Message: "用户已存在"}
 	}
 	return nil
@@ -220,9 +284,9 @@ func (s *InMemoryUserStore) UpdateRole(_ context.Context, userID string, role st
 	s.users.Range(func(key, v any) bool {
 		u := v.(*User)
 		if u.ID == userID {
-			copy := *u
-			copy.Role = role
-			s.users.Store(key, &copy)
+			cloned := *u
+			cloned.Role = role
+			s.users.Store(key, &cloned)
 			found = true
 			return false
 		}

@@ -86,7 +86,7 @@ System 消息不计入普通消息数窗口，也不会被普通或 Token 裁剪
 - 消息数触发：普通消息达到 `CONTEXT_MAX_MESSAGES=400` 时，将最旧 200 条压缩成一条摘要消息，并原样保留最新 200 条。
 - 消息数达到上限时优先执行消息维度策略；随后仍执行最终 Token 硬裁剪。
 - System 和 pinned 消息不进入摘要候选。
-- 当前按单条消息切分，不保留 ToolCall/Tool Result 原子组边界。
+- Tool Call（Assistant + ToolCalls）与对应的 Tool Result 按 ToolCallID 组成原子组；裁剪和摘要时同留同删，不会拆分。
 
 Token 最终硬限制始终执行；`token` 模式仅跳过消息数限制，`message` 和 `hybrid`
 启用消息数限制。
@@ -172,13 +172,7 @@ Provider 的真实 Prompt/Completion/Total Token。
 
 ## 11. 验证
 
-离线演示：
-
-```powershell
-go run ./cmd/contextdemo
-```
-
-2026-07-30 实际执行结果：
+2026-07-30 实际执行结果（120 轮长对话，无需 API Key）：
 
 ```text
 rounds=120 original_messages=481 original_tokens=123378

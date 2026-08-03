@@ -109,7 +109,7 @@ Registry 只存定义，Executor 固定执行 Schema、ACL、Permission、Approv
 - 动态递归 spawn；
 - 不受父权限限制的 worker。
 
-本项目要求 `child tools ⊆ parent allowed tools`，基础链固定使用 math、research、workspace 三个子 Agent。
+本项目要求 `child tools ⊆ parent allowed tools`，基础链固定使用 explorer、planner、implementation、reviewer、research 五个专业子 Agent。
 
 ## 明确拒绝的参考路径
 
@@ -161,7 +161,7 @@ ownerID + threadID
 | ToolResult | 结构化 content/error/metadata | 所有结果进入下一模型轮次 |
 | Session | ownerID + threadID Store | 不采用本地 JSONL 作为 HTTP 授权 |
 | Context | trim + summary + boundary | 摘要旧消息并保留近期完整组 |
-| Subagent | 3 个静态专业 Agent | 复用 Runtime 和独立上下文 |
+| Subagent | 5 个静态专业 Agent | 复用 Runtime 和独立上下文 |
 | MCP | raw Adapter -> Registry -> Executor | 禁止独立执行入口 |
 | Audit | 脱敏安全事件 | 统一阶段事件 |
 

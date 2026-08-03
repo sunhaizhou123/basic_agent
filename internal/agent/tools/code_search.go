@@ -26,6 +26,9 @@ func CodeSearchTool(ctx context.Context, p CodeSearchParams) (string, error) {
 	if p.Pattern == "" {
 		return "搜索模式不能为空", nil
 	}
+	if len(p.Pattern) > 1024 {
+		return "正则表达式过长（最大 1024 字符）", nil
+	}
 
 	root := p.Path
 	if root == "" {
@@ -113,19 +116,9 @@ func CodeSearchTool(ctx context.Context, p CodeSearchParams) (string, error) {
 			return nil
 		}
 
-		// 读取全部行
-		f, openErr := os.Open(path)
-		if openErr != nil {
-			return nil
-		}
-		defer f.Close()
-
-		if _, seekErr := f.Seek(0, 0); seekErr != nil {
-			return nil
-		}
-
+		// 使用已读取的 data 进行行扫描，避免重复文件 I/O
 		var lines []string
-		scanner := bufio.NewScanner(f)
+		scanner := bufio.NewScanner(strings.NewReader(string(data)))
 		for scanner.Scan() {
 			lines = append(lines, scanner.Text())
 		}

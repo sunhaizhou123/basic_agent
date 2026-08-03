@@ -50,6 +50,8 @@ CORS_ALLOWED_ORIGINS=http://localhost:8080,http://127.0.0.1:8080
 ALLOWED_DIR=D:/VSCodeProjects/basic_agent
 ```
 
+以上为核心配置示例。完整配置项（Token 计数、上下文摘要阈值、长期记忆策略、后台 Worker 租约等）见 `.env.example`。
+
 密钥只保存在环境变量或 `.env` 中，不进入源码、日志、ToolResult 或模型消息。
 
 ### 2. 启动
@@ -81,13 +83,13 @@ Config
   -> ModelProvider + Eino Adapter
   -> ToolRegistry
   -> ToolExecutor
-  -> explorer_agent / planner_agent / implementation_agent / test_agent / reviewer_agent / research_agent
+  -> explorer_agent / planner_agent / implementation_agent / reviewer_agent / research_agent
   -> Supervisor
   -> Eino Runner
   -> Gin / SSE / Web
 ```
 
-基础运行链固定使用 3 个专业子 Agent，符合 WPS“2～3 个子 Agent”的要求。Skill 作为上下文规格存在，不自动扩大基础 Supervisor 的 Agent 数量或权限。
+基础运行链固定使用 5 个专业子 Agent，符合 WPS”2～3 个子 Agent”的最低要求并在此基础上扩展。Skill 作为上下文规格存在，不自动扩大基础 Supervisor 的 Agent 数量或权限。
 
 ## 目录结构
 
@@ -103,12 +105,11 @@ internal/
   ctxmgr/                   消息/Token 裁剪、TokenCounter、LLM 摘要
   handler/                  Gin API、SSE、HITL 恢复、上下文组装
   hitl/                     Interrupt、Approval、Checkpoint
-  mcp/                      MCP Client 与 Tool Adapter
+  logger/                   日志级别与输出
   memory/                   短期 CheckpointStore、统一长期记忆 Service/Repository
   modelprovider/            Provider 接口、OpenAI Adapter、Fake Provider
-  skill/                    Skill 规格
+  securityguard/            意图分类与安全守卫
   store/                    SQLite Schema 初始化与 approvals 兼容迁移
-  task/                     Task Store
 web/                        原生 Web 页面和静态资源
 docs/                       需求、架构、设计、计划与验收材料
 ```
@@ -119,13 +120,13 @@ docs/                       需求、架构、设计、计划与验收材料
 |---|---|
 | 身份与权限 | 登录、Session、RBAC、统一 Tool ACL、user/thread 隔离、Web 用户管理 |
 | HITL | interrupt/resume、精确 Approval capability、批准/拒绝、CheckpointStore、Web 审批 |
-| Tool 与多 Agent | ToolRegistry、ToolExecutor、ToolResult、ReAct、MaxIterations、3 个专业子 Agent |
+| Tool 与多 Agent | ToolRegistry、ToolExecutor、ToolResult、ReAct、MaxIterations、5 个专业子 Agent |
 | Context | 消息数/Token 裁剪、system 保留、Tool 配对、TokenCounter、LLM 摘要 |
 | Memory | CheckpointStore 与统一长期记忆 Service/Repository、SQLite 持久化、跨会话偏好、严格隔离 |
 
 ## Tool 执行链
 
-所有内置、MCP、Supervisor direct 和子 Agent Tool 统一经过：
+所有内置、MCP/外部、Supervisor direct 和子 Agent Tool 统一经过：
 
 ```text
 lookup
@@ -148,15 +149,14 @@ lookup
 - ApprovalMode 跨 HITL resume 保持，子 Agent 可继承请求模式或独立配置；
 - Approval 绑定一次精确的 run、owner、thread、tool 和 canonical args；
 - ToolResult 保留 ToolCallID 并在下一轮模型调用前回填；
-- 网页、MCP、文件和 Memory 内容默认不可信。
+- 网页、MCP/外部、文件和 Memory 内容默认不可信。
 
 ## 多 Agent
 
 ```text
 supervisor
   -> explorer_agent / planner_agent / implementation_agent
-  -> research_agent
-  -> test_agent / reviewer_agent / research_agent
+  -> reviewer_agent / research_agent
 ```
 
 - 每个子 Agent 使用同一套 ReAct Runtime；
@@ -195,8 +195,7 @@ Context 管理保证：
 
 所有 Supervisor、子 Agent 和 ReAct 内部轮次都通过统一模型中间层处理；
 `Checkpoint.Messages` 始终保存完整原历史，滚动摘要单独保存在
-`Checkpoint.State`。可执行 `go run ./cmd/contextdemo` 运行无需 API Key 的
-120 轮长对话演示。完整配置、算法和限制见
+`Checkpoint.State`。完整配置、算法和限制见
 [上下文窗口子系统设计](docs/context-management.md)。
 
 Memory 分层：
@@ -221,10 +220,10 @@ Memory 分层：
 | 认证 | login、register、logout、me |
 | 用户 | list、create、update role |
 | Chat | send、history、thread CRUD、context |
-| HITL | pending、approve、reject、status |
-| Memory | list/show/patch/delete、extract、consolidate、settings、cleanup |
-| Tool/Skill | list |
-| Task/Background | CRUD、status、stop |
+| HITL | pending、approve、reject、suggest、status |
+| Memory | list/create/show/patch/delete、preferences/parse、extract、consolidate、settings、status、cleanup |
+| Tool/Skill | list、permissions（查看，admin 可改） |
+| Task/Background | list、get、stop |
 
 Chat 使用 SSE。审批和状态响应只返回脱敏业务字段，不返回 bearer Session。
 
@@ -235,21 +234,16 @@ Chat 使用 SSE。审批和状态响应只返回脱敏业务字段，不返回 b
 - 文件 Tool 默认限制在 workspace；
 - Shell 始终属于高权限；`plan` 拒绝、`accept_edits` 或默认 ask 策略审批、`auto` 仍受 ACL；
 - WebFetch 对 DNS/IP、重定向、大小和取消做统一限制；
-- SQLite 启动时建表，并对旧 approvals 表执行主键兼容迁移；当前没有版本追踪表；
+- SQLite 启动时建表，并对旧 approvals 表执行主键兼容迁移；版本化迁移通过 `schema_migrations` 管理；
 - Tool 审计只记录脱敏事件；
 - 多线程 SSE 渲染状态按 thread/run 隔离。
 
 ## 文档
 
-- [WPS 需求分析](docs/requirements-analysis.md)
 - [需求矩阵](docs/requirements-matrix.md)
-- [目标架构](docs/architecture.md)
 - [详细设计](docs/design.md)
 - [上下文窗口子系统设计](docs/context-management.md)
 - [长期记忆子系统](docs/long-term-memory.md)
-- [完成态审计基准](docs/current-state-audit.md)
-- [目标能力基线](docs/gap-analysis.md)
 - [实施计划](docs/implementation-plan.md)
 - [三框架对比](docs/framework-comparison.md)
 - [参考项目研究](docs/reference-projects.md)
-- [目标验收报告](docs/acceptance-report.md)

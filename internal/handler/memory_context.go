@@ -3,20 +3,21 @@ package handler
 import (
 	"context"
 
-	"basic_agent/internal/memory"
+	domain "basic_agent/internal/memory/domain"
+	memservice "basic_agent/internal/memory/service"
 )
 
 func snapshotManagedMemories(
 	ctx context.Context,
-	service *memory.Service,
-	scope memory.Scope,
+	service *memservice.Service,
+	scope domain.Scope,
 ) map[string]int {
 	result := map[string]int{}
 	if service == nil {
 		return result
 	}
-	items, err := service.List(ctx, memory.MemoryListQuery{
-		Scope: scope, Status: memory.StatusActive, Limit: 1000,
+	items, err := service.List(ctx, domain.MemoryListQuery{
+		Scope: scope, Status: domain.StatusActive, Limit: 1000,
 	})
 	if err != nil {
 		return result

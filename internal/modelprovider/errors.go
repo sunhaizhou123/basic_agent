@@ -15,7 +15,6 @@ const (
 	ErrorCodeCanceled         ErrorCode = "canceled"
 	ErrorCodeDeadlineExceeded ErrorCode = "deadline_exceeded"
 	ErrorCodeUpstream         ErrorCode = "upstream_error"
-	ErrorCodeScriptExhausted  ErrorCode = "script_exhausted"
 )
 
 // ProviderError is the normalized model-provider error. Cause is retained for

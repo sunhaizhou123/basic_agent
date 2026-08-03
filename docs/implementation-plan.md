@@ -48,7 +48,8 @@
 
 验收：
 
-- lookup/schema/ACL/permission/approval 每阶段短路；
+- lookup/schema/path/ACL/permission/approval 每阶段短路；
+- 路径沙箱预校验：超界路径在审批弹出前返回 `path_denied`，不消费审批；
 - raw Tool 调用次数准确；
 -所有 Tool 类型无旁路。
 
@@ -98,13 +99,15 @@
 
 ```text
 explorer_agent
-research_agent
+planner_agent
 implementation_agent
+reviewer_agent
+research_agent
 ```
 
 验收：
 
-- 基础子 Agent 数量为 3；
+- 基础子 Agent 数量为 5；
 - 每个子 Agent 使用 ReAct；
 -child tools 是 parent allow set 子集；
 -无递归；
@@ -216,7 +219,7 @@ git diff --check
 
 1. 权限差异；
 2. HITL；
-3. 3 Agent 路由；
+3. 5 子 Agent 路由；
 4. 长对话；
 5. 跨会话 Memory；
 6. SQLite 恢复。

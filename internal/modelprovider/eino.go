@@ -18,11 +18,6 @@ type EinoProvider struct {
 	chatModel    model.BaseChatModel
 }
 
-// NewEinoProvider wraps an Eino model without copying or reimplementing its SDK.
-func NewEinoProvider(chatModel model.BaseChatModel) (*EinoProvider, error) {
-	return newNamedEinoProvider("eino", chatModel)
-}
-
 func newNamedEinoProvider(providerName string, chatModel model.BaseChatModel) (*EinoProvider, error) {
 	if chatModel == nil {
 		return nil, newBoundaryError(

@@ -12,13 +12,14 @@
 
 设计原则：
 
-- 单一 Runtime、Registry、Executor；
-- 身份和授权不依赖 Prompt；
-- Tool 定义与执行分离；
-- Approval 精确绑定一次操作；
-- Context、短期 Checkpoint、长期 Memory 分层；
-- Provider 与 Fake 可替换；
-- 外部内容默认不可信。
+1. WPS 明确要求优先。
+2. 保留 Go + Eino ADK + Gin + SQLite。
+3. 只维护一套 ReAct Runtime。
+4. Prompt 不是安全边界。
+5. Registry 管理定义，Executor 统一执行。
+6. Authentication、ACL、Permission、Approval 分阶段决策。
+7. 登录 Session、对话 Checkpoint、HITL Checkpoint、Context 和长期 Memory 分层。
+8. 所有未知或缺失状态 fail closed。
 
 ## 2. 技术选择
 
@@ -34,23 +35,72 @@
 
 三框架选型见 `framework-comparison.md`。
 
-## 3. Composition Root
+## 3. 生产组装
 
-`cmd/server/main.go` 依次：
+入口：`cmd/server/main.go`
 
-1. 加载配置；
-2. 打开数据库，启动时建表并执行 approvals 表兼容迁移；
-3. 构造 Provider 和 Eino Adapter；
-4. 构造 Store、TokenCounter、Summarizer 和 AuditSink；
-5. 注册 Tool；
-6. 构造 Executor；
-7. 构造 6 个专业子 Agent；
-8. 构造 Supervisor 和 Runner；
-9. 构造 Handler、Router 和 Web。
+```text
+Config
+  -> SQLite / InMemory Stores
+  -> ModelProvider
+  -> Eino ChatModel Adapter
+  -> TokenCounter + Summarizer
+  -> ToolRegistry
+  -> ToolExecutor
+  -> Skill Specifications
+  -> explorer_agent / planner_agent / implementation_agent / reviewer_agent / research_agent
+  -> Supervisor
+  -> Eino Runner + CheckPointStore
+  -> Gin + CORS + Recovery + SSE + Web
+```
 
-业务包不创建第二套生产 Runtime。
+基础 Supervisor 固定路由专业子 Agent（可并行多实例）。扩展 Skill 只提供提示词和 Tool 规格，不自动变成额外基础子 Agent。
 
-## 4. 身份与权限
+## 4. 分层
+
+```text
+Browser
+  -> Gin HTTP / SSE
+  -> Application Handlers
+  -> Agent / Auth / HITL / Context / Memory
+  -> Provider / SQLite / MCP Adapters
+```
+
+| 层 | 职责 |
+|---|---|
+| Composition | 选择生产实现、组装 Runner 和 Router |
+| HTTP | 认证后的 API、SSE、DTO、恢复入口 |
+| Agent | Registry、Executor、ReAct、Supervisor |
+| Identity | User、Session、RBAC、AuthContext |
+| HITL | InterruptPayload、Decision、Checkpoint |
+| Context | Token、裁剪、摘要、信任边界 |
+| Memory | 短期和长期 Store |
+| Infrastructure | Provider、SQLite、MCP、Audit |
+
+Domain 不反向依赖 HTTP；外部 Adapter 不绕过 Executor。
+
+## 5. Chat 请求
+
+```text
+POST /api/v1/chat/send
+  -> AuthMiddleware validates Session
+  -> UserStore resolves role
+  -> owner-scoped thread Load/Create
+  -> load history
+  -> retrieve user memory as untrusted data
+  -> build protected context
+  -> summarize/trim
+  -> inject ApprovalMode
+  -> Supervisor
+  -> ReAct subagent
+  -> ToolExecutor
+  -> SSE
+  -> persist messages/checkpoint/status
+```
+
+AuthContext 通过 Go `context.Context` 传给 Handler、Agent、Executor 和 Tool，不序列化到模型消息。
+
+## 6. 身份与权限
 
 ### User
 
@@ -93,11 +143,23 @@ Role
 
 SessionID 只用于认证入口，不进入后续模型上下文或业务 DTO。
 
+### 身份流程
+
+```text
+username/password
+  -> bcrypt
+  -> SessionStore
+  -> AuthMiddleware
+  -> AuthContext
+  -> role
+  -> Tool ACL
+```
+
 ### ACL
 
 角色到 Tool 的权限集中配置。Executor 在 raw Tool 前统一校验，Tool 函数不判断角色。
 
-## 5. HITL
+## 7. HITL
 
 ### CallerIdentity
 
@@ -158,15 +220,15 @@ ApprovalMode
 ### 流程
 
 ```text
-Ask
-  -> persist InterruptPayload
-  -> interrupt
-  -> display safe DTO
-  -> approve/reject
-  -> conditional update
-  -> resume original caller
-  -> rerun node
-  -> consume once
+Executor returns Ask
+  -> save InterruptPayload
+  -> compose.Interrupt
+  -> save Eino checkpoint
+  -> Web approve/reject
+  -> conditional decision transition
+  -> resume OriginalCaller
+  -> interrupted node reruns
+  -> consume exact decision once
 ```
 
 恢复语义为节点重跑。`ApprovalMode` 随 `InterruptPayload` 持久化，并在 resume 时重新注入执行上下文。
@@ -182,7 +244,7 @@ Ask
 - 后续危险 Tool 重新审批；
 - API DTO 不包含 SessionID。
 
-## 6. ToolRegistry
+## 8. ToolRegistry
 
 注册项：
 
@@ -207,14 +269,36 @@ Delegation
 
 超时由 `ToolExecutionCall.Timeout` 和 Executor 默认超时统一控制；输出信任标记位于 `ToolResult.Metadata.Trusted`，二者都不是 `ToolMeta` 字段。
 
-注册时校验重名、名称、描述、Schema 和风险元数据。
+注册时校验重名、名称、描述、Schema 和风险元数据。Registry 不执行 Tool，也不做 ACL 或 Approval。
 
-## 7. ToolExecutor
+## 9. ToolExecutor
+
+```text
+lookup
+  -> parse JSON
+  -> validate Schema
+  -> path sandbox
+  -> Tool ACL
+  -> PermissionEvaluator
+  -> one-shot Approval
+  -> timeout/cancel context
+  -> raw Tool
+  -> output budget
+  -> ToolResult normalization
+  -> redacted audit
+```
+
+未设置显式 `ApprovalMode` 时的安全优先级：
+
+```text
+deny > HITLRequired/ask > explicit allow > default deny
+```
 
 | 阶段 | 目标 |
 |---|---|
 | lookup | 只执行已注册 Tool |
 | parse/schema | 模型 Schema 与执行校验同源 |
+| path | 文件路径沙箱预校验，超界路径在审批前拦截 |
 | ACL | 角色到 Tool |
 | Permission | allow/ask/deny |
 | Approval | 精确一次性 capability |
@@ -238,7 +322,7 @@ Web 将 `approval_mode` 随 Chat 请求提交，ChatHandler 注入 Go context。
 
 所有短路阶段不调用 raw Tool。
 
-## 8. ToolResult
+## 10. ToolResult
 
 ```json
 {
@@ -255,42 +339,51 @@ Web 将 `approval_mode` 随 Chat 请求提交，ChatHandler 注入 Go context。
 }
 ```
 
-ToolResult 与 ToolCallID 配对。外部内容使用 `trusted=false`。
+ToolResult 与 ToolCallID 配对。外部网页、MCP、文件和 Memory 数据标记 `trusted=false`。ToolResult 不包含 bearer、密码、API Key 或完整敏感参数。
 
-## 9. ReAct
+## 11. ReAct
 
 ```text
-Reason
-  -> Act(ToolCall)
-  -> ToolExecutor
-  -> Observe(ToolResult)
-  -> Reason
-  -> final
+model
+  -> ToolCall?
+     yes -> ToolExecutor -> matching ToolResult -> model
+     no  -> final response
 ```
 
-MaxIterations 配置在 10～20，超限返回稳定结果。Provider error、Tool error、cancel 和 deadline 均可诊断。
+停止条件：
 
-## 10. Supervisor
+- 模型给出最终答案；
+- 达到 MaxIterations（配置范围 10～20）；
+- 用户取消；
+- deadline；
+- Provider/Tool 返回可诊断结果；
+- HITL interrupt。
+
+ToolCallID 在 Tool Call、Executor Result 和下一模型轮次之间保持一致。
+
+## 12. Supervisor
 
 ```text
 supervisor
-  -> explorer_agent / planner_agent / implementation_agent / test_agent / reviewer_agent / research_agent
-  -> research_agent
-  -> implementation_agent
+  -> explorer_agent（×4，并行探索）
+  -> planner_agent（×2，规划调度）
+  -> implementation_agent（×3，代码实现）
+  -> reviewer_agent（×3，代码审查）
+  -> research_agent（×4，信息检索）
 ```
 
 每个子 Agent：
 
-- 复用 ReAct；
+- 复用同一 ReAct 构造；
 - 拥有明确 Tool 子集；
-- 不递归；
+- 不递归持有 AgentTool；
 - 使用独立任务上下文；
-- 继承身份、deadline 和 Approval；
+- 继承身份、Approval、cancel 和 deadline；
 - 经统一 Executor。
 
 Skill 只描述提示和 Tool 组合，不自动生成额外基础 Agent。
 
-## 11. Context
+## 13. Context
 
 ### TokenCounter
 
@@ -307,19 +400,39 @@ Skill 只描述提示和 Tool 组合，不自动生成额外基础 Agent。
 ### 摘要
 
 ```text
-protected context
-  + LLM summary of old groups
-  + recent groups
-  + current message
+protected system/task state
+  + owner-scoped history
+  + retrieved memory as quoted untrusted data
+  + current user message
+  -> token count
+  -> summarize old complete groups
+  -> retain recent complete groups
+  -> final token validation
 ```
+
+保护：
+
+- system；
+- 当前任务目标；
+- Tool Call/Result 完整组；
+- 当前用户消息；
+- 关键状态和决策。
 
 摘要保留目标、事实、决定和未完成状态。外部文本不提升为授权指令。
 
 ### 最终校验
 
-固定上下文和可裁剪历史共享同一 Token 预算。模型调用前重新计数。
+固定上下文和可裁剪历史共享同一 Token 预算。固定上下文本身超过窗口时返回显式错误。模型调用前重新计数。
 
-## 12. Memory
+## 14. Memory
+
+| Store | Key | 用途 |
+|---|---|---|
+| `auth.SessionStore` | SessionID + UserID | 登录身份 |
+| `memory.CheckpointStore` | ownerID + threadID | 对话状态 |
+| `hitl.CheckpointStore` | runID | HITL 状态 |
+| Eino `CheckPointStore` | runID | Runtime interrupt/resume |
+| `memory.Service` + `memory.Repository` | tenantID + userID + scope + memory_key | 跨对话偏好、事实、习惯和历史 |
 
 ### 短期
 
@@ -351,7 +464,9 @@ UpdatedAt
 - 偏好更新使用事务/CAS；
 - userID/threadID 由 AuthContext 注入。
 
-## 13. Provider
+短期 Checkpoint 提供 InMemory/SQLite 实现；长期 Memory 使用版本化 SQLite Repository。两者生命周期和存储边界独立。
+
+## 15. Provider
 
 `internal/modelprovider/` 分离：
 
@@ -369,13 +484,31 @@ Fake 支持：
 - Provider error；
 - cancel。
 
-## 14. SQLite
+## 16. SQLite
+
+当前表：
+
+- users
+- sessions
+- threads
+- approvals
+- tasks
+- cron_jobs
+- hitl_checkpoints
+- schema_migrations
+- long_term_memories
+- memory_candidates
+- memory_settings
+- memory_sessions
+- memory_jobs
+- memory_audit_events
 
 当前 Schema 管理：
 
 - 启动时使用 `CREATE TABLE IF NOT EXISTS` 创建当前表；
 - `migrateApprovalsTable()` 只兼容修复旧版 approvals 主键；
-- 当前已有 `schema_migrations` 表和版本号序列管理长期记忆 Migration；
+- `schema_migrations` 管理版本化迁移；
+- 版本 1 创建长期记忆子系统，版本 2 迁移并删除旧 `memories` 表；
 - approvals 的复杂载荷序列化到 `payload_json`，常用查询和状态字段保留为独立列；
 
 其他完成态存储约束：
@@ -388,7 +521,17 @@ Fake 支持：
 - WAL 和 busy timeout；
 - 参数绑定。
 
-## 15. Web
+## 17. HTTP 与 Web
+
+API：
+
+- auth；
+- admin user management；
+- chat/thread/context；
+- HITL；
+- Memory/preferences；
+- Tool/Skill；
+- Task/Background。
 
 页面：
 
@@ -405,24 +548,28 @@ Fake 支持：
 - HttpOnly/Secure/SameSite Cookie；
 - CORS allowlist；
 - 安全 Markdown；
+- 安全链接 scheme；
+- CSP 和安全响应头；
 - thread/run 级 SSE 状态；
 - immutable threadID；
 - Approval DTO 脱敏；
-- CSP 和安全响应头。
+- admin/visitor、HITL、长对话、跨会话 Memory 可现场演示。
 
-## 16. 文件、Shell、Web 与 MCP
+## 18. 文件、Shell、Web 与 MCP
 
 - 文件默认 workspace；
+- Executor 在 Schema 后、ACL 前做路径沙箱预校验，超界路径在审批弹出前返回 `path_denied`；
 - lexical + resolved path 校验；
-- 敏感文件拒绝；
-- 原子单文件写入；
+- symlink/junction 和敏感路径逃逸拒绝；
+- 单文件原子写入；
 - 批量写入具备事务式回滚语义；
-- Shell 使用最小环境；`plan` 拒绝执行，`accept_edits` 或默认 ask 策略进入审批，`auto` 仍受 Tool ACL 约束；
-- WebFetch 校验私网、重定向、大小和取消；
+- Shell 高权限；`plan` 拒绝执行，`accept_edits` 或默认 ask 策略进入审批，`auto` 仍受 Tool ACL 约束；
+- Shell 使用最小环境变量和 cancel/deadline；
+- WebFetch 校验 DNS/IP、私网、重定向、大小和取消；
 - MCP Adapter 注册后只经 Executor；
 - 外部结果均视为不可信。
 
-## 17. Audit
+## 19. Audit
 
 AuditSink 持久化：
 
@@ -438,15 +585,34 @@ errorCode
 duration
 ```
 
-所有凭据和敏感正文脱敏。
+不记录：
 
-## 18. 验收
+```text
+SessionID
+password
+API Key
+完整敏感参数
+外部响应正文
+```
 
-完成态提供：
+## 20. 完成态
 
-- admin/visitor 权限演示；
-- HITL approve/reject 演示；
-- 6 子 Agent 路由演示；
-- 长对话裁剪/摘要演示；
-- 跨会话 Memory 演示；
-- SQLite 重启、启动建表与 approvals 兼容迁移演示。
+完成态同时满足：
+
+- 五个 WPS 模块进入同一生产链；
+- 专业子 Agent 路由；
+- Tool 统一 Executor；
+- HITL 精确、一次性、可恢复；
+- Context 不超窗口；
+- Memory 严格隔离且可跨会话；
+- Web 和 SQLite 满足安全边界；
+- 自动化和现场演示均提供验收证据。
+
+验收演示：
+
+1. admin/visitor 权限差异；
+2. HITL approve/reject；
+3. 子 Agent 路由；
+4. 长对话裁剪和摘要；
+5. 跨会话偏好；
+6. SQLite 重启后数据恢复。

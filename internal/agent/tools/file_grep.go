@@ -26,6 +26,9 @@ func GrepTool(ctx context.Context, p GrepParams) (string, error) {
 	if pattern == "" {
 		return "搜索模式不能为空", nil
 	}
+	if len(pattern) > 1024 {
+		return "正则表达式过长（最大 1024 字符）", nil
+	}
 
 	root := p.Path
 	if root == "" {
@@ -74,14 +77,13 @@ func GrepTool(ctx context.Context, p GrepParams) (string, error) {
 		}
 		path = checkedPath
 		if info.IsDir() {
+			if skipDirs[info.Name()] {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 
-		// 跳过二进制文件和隐藏目录
-		if strings.HasPrefix(path, ".git") || strings.HasPrefix(path, "vendor") {
-			return nil
-		}
-
+		// 跳过二进制文件
 		data, err := os.ReadFile(path)
 		if err != nil {
 			return nil
@@ -90,18 +92,8 @@ func GrepTool(ctx context.Context, p GrepParams) (string, error) {
 			return nil
 		}
 
-		f, err := os.Open(path)
-		if err != nil {
-			return nil
-		}
-		defer f.Close()
-
-		// 回到文件开头
-		if _, err := f.Seek(0, 0); err != nil {
-			return nil
-		}
-
-		scanner := bufio.NewScanner(f)
+		// 使用已读取的 data 进行行扫描，避免重复文件 I/O
+		scanner := bufio.NewScanner(strings.NewReader(string(data)))
 		lineNum := 0
 		fileHasMatch := false
 		var lines []string

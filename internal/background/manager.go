@@ -3,15 +3,57 @@ package background
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"os/exec"
 	"runtime"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
+
+	"github.com/google/uuid"
 )
+
+// maxBackgroundOutputBytes caps the output captured per stream (stdout/stderr)
+// so a runaway command cannot exhaust memory.
+const maxBackgroundOutputBytes = 10 * 1024 * 1024 // 10MB limit
+
+// limitedWriter wraps a bytes.Buffer and silently discards bytes beyond the
+// configured cap. It reports the full write length to the caller so the command
+// does not abort on a write error.
+type limitedWriter struct {
+	buf       bytes.Buffer
+	remaining int64
+	truncated bool
+}
+
+func newLimitedWriter(maxBytes int64) *limitedWriter {
+	return &limitedWriter{remaining: maxBytes}
+}
+
+func (w *limitedWriter) Write(p []byte) (int, error) {
+	if w.remaining <= 0 {
+		w.truncated = true
+		return len(p), nil // silently discard
+	}
+	toWrite := int64(len(p))
+	if toWrite > w.remaining {
+		toWrite = w.remaining
+		w.truncated = true
+	}
+	n, err := w.buf.Write(p[:toWrite])
+	w.remaining -= int64(n)
+	return len(p), err
+}
+
+func (w *limitedWriter) String() string {
+	s := w.buf.String()
+	if w.truncated {
+		s += "\n... [输出已截断，超出 10MB 限制]"
+	}
+	return s
+}
 
 // Task 后台任务
 type Task struct {
@@ -21,39 +63,53 @@ type Task struct {
 	Output  string
 	WorkDir string
 	Cancel  context.CancelFunc
-	Started time.Time
+	Started int64 // Unix 时间戳
 	UserID  string
 }
 
-// Manager 后台任务管理器
+// Manager 后台任务管理器（SQLite 持久化）
 type Manager struct {
-	mu    sync.RWMutex
-	tasks map[string]*Task
-	seq   atomic.Int64
+	db     *sql.DB
+	mu     sync.RWMutex
+	cancel map[string]context.CancelFunc // 仅存活的取消句柄
 }
 
 // NewManager 创建后台任务管理器
-func NewManager() *Manager {
-	return &Manager{tasks: make(map[string]*Task)}
+func NewManager(db *sql.DB) *Manager {
+	return &Manager{
+		db:     db,
+		cancel: make(map[string]context.CancelFunc),
+	}
+}
+
+// RecoverOrphanedTasks 将上次运行中未完成的后台任务标记为失败
+func (m *Manager) RecoverOrphanedTasks() {
+	now := time.Now().Unix()
+	_, _ = m.db.ExecContext(context.Background(), `
+		UPDATE background_tasks
+		SET status = 'failed', output = output || ? , updated_at = ?
+		WHERE status = 'running'
+	`, "\n[服务器重启]", now)
 }
 
 // Start 启动一个后台命令，返回任务 ID
 func (m *Manager) Start(command, workDir, userID string) string {
-	id := fmt.Sprintf("bg_%d", m.seq.Add(1))
+	id := "bg_" + uuid.New().String()
+	now := time.Now().Unix()
+
 	ctx, cancel := context.WithCancel(context.Background())
 
-	t := &Task{
-		ID:      id,
-		Command: command,
-		Status:  "running",
-		WorkDir: workDir,
-		Cancel:  cancel,
-		Started: time.Now(),
-		UserID:  userID,
+	_, err := m.db.ExecContext(context.Background(), `
+		INSERT INTO background_tasks (id, command, status, output, work_dir, user_id, started_at, updated_at)
+		VALUES (?, ?, 'running', '', ?, ?, ?, ?)
+	`, id, command, workDir, userID, now, now)
+	if err != nil {
+		cancel()
+		return ""
 	}
 
 	m.mu.Lock()
-	m.tasks[id] = t
+	m.cancel[id] = cancel
 	m.mu.Unlock()
 
 	// 异步执行
@@ -69,26 +125,35 @@ func (m *Manager) Start(command, workDir, userID string) string {
 		}
 		cmd.Env = sanitizedEnvironment()
 
-		var stdout, stderr bytes.Buffer
-		cmd.Stdout = &stdout
-		cmd.Stderr = &stderr
+		stdout := newLimitedWriter(maxBackgroundOutputBytes)
+		stderr := newLimitedWriter(maxBackgroundOutputBytes)
+		cmd.Stdout = stdout
+		cmd.Stderr = stderr
 
 		err := cmd.Run()
 
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		if t, ok := m.tasks[id]; ok {
-			t.Output = stdout.String()
-			if stderr.Len() > 0 {
-				t.Output += "\n[stderr] " + stderr.String()
-			}
-			if err != nil {
-				t.Status = "failed"
-				t.Output += fmt.Sprintf("\n[error] %v", err)
-			} else {
-				t.Status = "completed"
-			}
+		var output string
+		var status string
+		output = stdout.String()
+		if stderr.buf.Len() > 0 || stderr.truncated {
+			output += "\n[stderr] " + stderr.String()
 		}
+		if err != nil {
+			status = "failed"
+			output += fmt.Sprintf("\n[error] %v", err)
+		} else {
+			status = "completed"
+		}
+
+		now := time.Now().Unix()
+		_, _ = m.db.ExecContext(context.Background(), `
+			UPDATE background_tasks SET status = ?, output = ?, updated_at = ?
+			WHERE id = ?
+		`, status, output, now, id)
+
+		m.mu.Lock()
+		delete(m.cancel, id)
+		m.mu.Unlock()
 	}()
 
 	return id
@@ -117,44 +182,82 @@ func sanitizedEnvironment() []string {
 
 // Get 获取后台任务
 func (m *Manager) Get(id string) (*Task, bool) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	t, ok := m.tasks[id]
-	if !ok {
+	var t Task
+	err := m.db.QueryRowContext(context.Background(), `
+		SELECT id, command, status, output, work_dir, user_id, started_at
+		FROM background_tasks WHERE id = ?
+	`, id).Scan(&t.ID, &t.Command, &t.Status, &t.Output, &t.WorkDir, &t.UserID, &t.Started)
+	if err == sql.ErrNoRows {
 		return nil, false
 	}
-	// 返回副本，避免外部修改
-	cp := *t
-	return &cp, true
+	if err != nil {
+		return nil, false
+	}
+	// 运行中的任务附加 CancelFunc
+	if t.Status == "running" {
+		m.mu.RLock()
+		t.Cancel = m.cancel[id]
+		m.mu.RUnlock()
+	}
+	return &t, true
 }
 
 // Stop 停止后台任务
 func (m *Manager) Stop(id string) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	t, ok := m.tasks[id]
-	if !ok {
-		return fmt.Errorf("任务 %s 不存在", id)
-	}
-	if t.Status != "running" {
+	cancel, exists := m.cancel[id]
+	if !exists {
+		m.mu.Unlock()
+		// 检查 DB 中是否存在
+		var status string
+		err := m.db.QueryRowContext(context.Background(),
+			"SELECT status FROM background_tasks WHERE id = ?", id).Scan(&status)
+		if err == sql.ErrNoRows {
+			return fmt.Errorf("任务 %s 不存在", id)
+		}
 		return fmt.Errorf("任务 %s 已结束", id)
 	}
-	t.Cancel()
-	t.Status = "failed"
-	t.Output += "\n[手动停止]"
+	delete(m.cancel, id)
+	m.mu.Unlock()
+
+	cancel()
+
+	now := time.Now().Unix()
+	_, _ = m.db.ExecContext(context.Background(), `
+		UPDATE background_tasks SET status = 'failed', output = output || ? , updated_at = ?
+		WHERE id = ?
+	`, "\n[手动停止]", now, id)
+
 	return nil
 }
 
 // List 列出所有后台任务
 func (m *Manager) List(userID string) []*Task {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+	var rows *sql.Rows
+	var err error
+	if userID == "" {
+		rows, err = m.db.QueryContext(context.Background(), `
+			SELECT id, command, status, output, work_dir, user_id, started_at
+			FROM background_tasks ORDER BY started_at DESC
+		`)
+	} else {
+		rows, err = m.db.QueryContext(context.Background(), `
+			SELECT id, command, status, output, work_dir, user_id, started_at
+			FROM background_tasks WHERE user_id = ? ORDER BY started_at DESC
+		`, userID)
+	}
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
 	var result []*Task
-	for _, t := range m.tasks {
-		if userID == "" || t.UserID == userID {
-			cp := *t
-			result = append(result, &cp)
+	for rows.Next() {
+		var t Task
+		if err := rows.Scan(&t.ID, &t.Command, &t.Status, &t.Output, &t.WorkDir, &t.UserID, &t.Started); err != nil {
+			continue
 		}
+		result = append(result, &t)
 	}
 	return result
 }

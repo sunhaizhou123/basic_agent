@@ -20,10 +20,3 @@ func NewTokenCounter(mode TokenCounterMode, tokenizerPath string) (TokenCounter,
 		return nil, fmt.Errorf("unsupported token counter mode %q", mode)
 	}
 }
-
-func TokenCounterName(counter TokenCounter) string {
-	if bpe, ok := counter.(*BpeTokenCounter); ok && bpe.IsBpeLoaded() {
-		return "bpe"
-	}
-	return "estimated"
-}

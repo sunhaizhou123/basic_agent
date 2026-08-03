@@ -6,11 +6,11 @@ import (
 	"strings"
 	"time"
 
-	"basic_agent/internal/memory"
+	memoryconfig "basic_agent/internal/memory/config"
 )
 
-func loadMemoryConfig() (memory.Config, error) {
-	config := memory.DefaultConfig()
+func loadMemoryConfig() (memoryconfig.Config, error) {
+	config := memoryconfig.DefaultConfig()
 	var err error
 	if config.Enabled, err = getEnvBool("MEMORY_ENABLED", config.Enabled); err != nil {
 		return config, err

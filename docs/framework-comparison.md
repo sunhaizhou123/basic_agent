@@ -157,7 +157,7 @@ login Session
 user -> supervisor -> specialist -> supervisor -> final
 ```
 
-WPS 明确要求 2～3 个专业子 Agent。本项目扩展为 explorer、planner、implementation、test、reviewer、research 六个 Agent，支持并行多实例。
+WPS 明确要求 2～3 个专业子 Agent。本项目扩展为 explorer、planner、implementation、reviewer、research 五个 Agent，支持并行多实例。
 
 ## 选择 Eino
 

@@ -15,18 +15,10 @@ type DeleteUserParams struct {
 	Reason   string `json:"reason" jsonschema:"description=删除原因"`
 }
 
-// toolsDB 全局数据库连接（由 main.go 通过 SetToolsDB 注入）
-var toolsDB *sql.DB
-
-// SetToolsDB 设置数据库连接（由 main.go 初始化时调用）
-func SetToolsDB(db *sql.DB) {
-	toolsDB = db
-}
-
 // DeleteUserTool 删除用户及其关联数据（线程、记忆、会话、任务、定时任务、审批）
 // 权限和 HITL 审批由框架统一拦截（Destructive + HITLRequired，仅 admin 可用）
-func DeleteUserTool(ctx context.Context, p DeleteUserParams) (string, error) {
-	if toolsDB == nil {
+func (d *ToolDeps) DeleteUserTool(ctx context.Context, p DeleteUserParams) (string, error) {
+	if d.DB == nil {
 		return "", fmt.Errorf("数据库未初始化")
 	}
 	if p.Username == "" {
@@ -36,7 +28,7 @@ func DeleteUserTool(ctx context.Context, p DeleteUserParams) (string, error) {
 	// 查找目标用户
 	var targetUserID string
 	var targetRole string
-	err := toolsDB.QueryRowContext(ctx,
+	err := d.DB.QueryRowContext(ctx,
 		"SELECT id, role FROM users WHERE name = ?", p.Username,
 	).Scan(&targetUserID, &targetRole)
 	if err == sql.ErrNoRows {
@@ -52,9 +44,9 @@ func DeleteUserTool(ctx context.Context, p DeleteUserParams) (string, error) {
 		return "", fmt.Errorf("不能删除自己")
 	}
 
-	// 不允许删除其他 admin（仅 admin 可以调用此工具，且不能删除 admin 同类）
-	if targetRole == auth.RoleAdmin && !isAdminFromCtx(ctx) {
-		return "", fmt.Errorf("无权删除管理员用户")
+	// 不允许删除任何管理员用户（包括自己已被上面排除的情况）
+	if targetRole == auth.RoleAdmin {
+		return "", fmt.Errorf("不能删除管理员用户")
 	}
 
 	// 统计删除数量，用于结果反馈
@@ -74,11 +66,24 @@ func DeleteUserTool(ctx context.Context, p DeleteUserParams) (string, error) {
 		{"tasks", "追踪任务", "DELETE FROM tasks WHERE user_id = ?"},
 		{"cron_jobs", "定时任务", "DELETE FROM cron_jobs WHERE user_id = ?"},
 		{"approvals", "审批记录", "DELETE FROM approvals WHERE user_id = ?"},
+		{"background_tasks", "后台任务", "DELETE FROM background_tasks WHERE user_id = ?"},
 	}
+
+	// 多表删除必须在事务中执行，保证原子性
+	tx, txErr := d.DB.BeginTx(ctx, nil)
+	if txErr != nil {
+		return "", fmt.Errorf("开启事务失败: %w", txErr)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
 
 	var deletedCounts []string
 	for _, t := range tables {
-		result, execErr := toolsDB.ExecContext(ctx, t.query, targetUserID)
+		result, execErr := tx.ExecContext(ctx, t.query, targetUserID)
 		if execErr != nil {
 			return "", fmt.Errorf("删除%s失败: %w", t.label, execErr)
 		}
@@ -89,10 +94,15 @@ func DeleteUserTool(ctx context.Context, p DeleteUserParams) (string, error) {
 	}
 
 	// 删除用户记录
-	_, err = toolsDB.ExecContext(ctx, "DELETE FROM users WHERE id = ?", targetUserID)
+	_, err = tx.ExecContext(ctx, "DELETE FROM users WHERE id = ?", targetUserID)
 	if err != nil {
 		return "", fmt.Errorf("删除用户记录失败: %w", err)
 	}
+
+	if commitErr := tx.Commit(); commitErr != nil {
+		return "", fmt.Errorf("提交事务失败: %w", commitErr)
+	}
+	committed = true
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "用户 %q（ID: %s）已被删除", p.Username, targetUserID)

@@ -186,6 +186,9 @@ func (e *ToolExecutor) executeBatch(
 	completed := 0
 	var summaries []string
 	for index, operation := range operations {
+		if ctx.Err() != nil {
+			break
+		}
 		operationCtx := context.WithValue(ctx, batchApprovedCallKey{}, batchApprovedCall{
 			runID:         hitl.GetRunID(ctx),
 			ownerID:       identity.UserID,
@@ -279,6 +282,9 @@ func (e *ToolExecutor) preflightBatch(
 		canonicalArgs, err := validateToolArguments(info, string(rawArgs))
 		if err != nil {
 			return "", nil, false, fmt.Errorf("第 %d 项参数无效: %w", index+1, err)
+		}
+		if err := e.validateToolPaths(ctx, name, canonicalArgs); err != nil {
+			return "", nil, false, fmt.Errorf("第 %d 项路径校验失败: %w", index+1, err)
 		}
 		duplicateKey := name + "\x00" + canonicalArgs
 		if _, duplicate := seen[duplicateKey]; duplicate {

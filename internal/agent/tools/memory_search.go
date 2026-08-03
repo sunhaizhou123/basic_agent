@@ -21,8 +21,8 @@ type managedMemorySearchResult struct {
 	score    int
 }
 
-func MemorySearchTool(ctx context.Context, params MemorySearchParams) (string, error) {
-	if managedMemoryService == nil {
+func (d *ToolDeps) MemorySearchTool(ctx context.Context, params MemorySearchParams) (string, error) {
+	if d.MemoryService == nil {
 		return "", fmt.Errorf("长期记忆服务未初始化")
 	}
 	query := strings.TrimSpace(params.Query)
@@ -33,7 +33,7 @@ func MemorySearchTool(ctx context.Context, params MemorySearchParams) (string, e
 	if userID == "" {
 		return "", fmt.Errorf("无法获取用户身份")
 	}
-	items, err := listManagedMemories(ctx, userID)
+	items, err := d.listManagedMemories(ctx, userID)
 	if err != nil {
 		return "", fmt.Errorf("读取长期记忆失败: %w", err)
 	}

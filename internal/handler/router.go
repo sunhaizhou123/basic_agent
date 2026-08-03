@@ -36,9 +36,7 @@ func SetupRouter(
 	hitlHandler *HITLHandler,
 	memoryHandler *MemoryHandler,
 	toolHandler *ToolHandler,
-	taskHandler *TaskHandler,
 	bgHandler *BackgroundHandler,
-	skillHandler *SkillHandler,
 ) {
 	api := r.Group("/api/v1")
 
@@ -99,20 +97,15 @@ func SetupRouter(
 
 		// 工具
 		authorized.GET("/tools", toolHandler.ListTools)
-
-		// 任务追踪
-		authorized.GET("/tasks", taskHandler.ListTasks)
-		authorized.POST("/tasks", taskHandler.CreateTask)
-		authorized.GET("/tasks/:id", taskHandler.GetTask)
-		authorized.PUT("/tasks/:id", taskHandler.UpdateTask)
-		authorized.DELETE("/tasks/:id", taskHandler.DeleteTask)
+		// 权限管理（所有认证用户可查看，仅 admin 可修改）
+		authorized.GET("/tools/permissions", toolHandler.GetPermissions)
+		admin.PUT("/tools/permissions/:toolName/roles/:role", toolHandler.UpdatePermission)
+		admin.DELETE("/tools/permissions/:toolName/roles/:role", toolHandler.DeletePermission)
 
 		// 后台任务
 		authorized.GET("/background", bgHandler.ListBackgroundTasks)
 		authorized.GET("/background/:id", bgHandler.GetBackgroundTask)
 		authorized.POST("/background/:id/stop", bgHandler.StopBackgroundTask)
 
-		// 技能
-		authorized.GET("/skills", skillHandler.ListSkills)
 	}
 }

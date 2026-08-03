@@ -10,7 +10,6 @@ import (
 	"basic_agent/internal/auth"
 	"basic_agent/internal/hitl"
 	"basic_agent/internal/logger"
-	"basic_agent/internal/mcp"
 
 	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/schema"
@@ -39,20 +38,16 @@ type HITLHandler struct {
 	approvalStore hitl.ApprovalStore
 	runner        *adk.Runner
 	einoStore     adk.CheckPointStore
-	mcpClient     mcp.Client
 	resumeSaver   ResumeSaver
-	subAgentModes map[string]agent.ApprovalMode // 子 Agent 名称→审批模式
 }
 
 // NewHITLHandler 创建人机协同处理器
-func NewHITLHandler(approvalStore hitl.ApprovalStore, runner *adk.Runner, einoStore adk.CheckPointStore, mcpClient mcp.Client, resumeSaver ResumeSaver, subAgentModes map[string]agent.ApprovalMode) *HITLHandler {
+func NewHITLHandler(approvalStore hitl.ApprovalStore, runner *adk.Runner, einoStore adk.CheckPointStore, resumeSaver ResumeSaver) *HITLHandler {
 	return &HITLHandler{
 		approvalStore: approvalStore,
 		runner:        runner,
 		einoStore:     einoStore,
-		mcpClient:     mcpClient,
 		resumeSaver:   resumeSaver,
-		subAgentModes: subAgentModes,
 	}
 }
 
@@ -69,7 +64,29 @@ func (h *HITLHandler) Pending(c *gin.Context) {
 	if list == nil {
 		list = []*hitl.InterruptPayload{}
 	}
-	c.JSON(http.StatusOK, list)
+	// 脱敏：OriginalCaller/DecisionBy 的 SessionID 不得通过 API JSON 泄露
+	safe := make([]hitl.InterruptPayload, 0, len(list))
+	for _, p := range list {
+		safe = append(safe, sanitizePayload(p))
+	}
+	c.JSON(http.StatusOK, safe)
+}
+
+// sanitizePayload 返回一个移除所有 CallerIdentity.SessionID 的 payload 副本，
+// 防止 SessionID 通过 API JSON 泄露（违反安全红线）。
+func sanitizePayload(p *hitl.InterruptPayload) hitl.InterruptPayload {
+	out := *p
+	out.OriginalCaller = hitl.CallerIdentity{
+		UserID:   p.OriginalCaller.UserID,
+		UserName: p.OriginalCaller.UserName,
+		Role:     p.OriginalCaller.Role,
+	}
+	out.DecisionBy = hitl.CallerIdentity{
+		UserID:   p.DecisionBy.UserID,
+		UserName: p.DecisionBy.UserName,
+		Role:     p.DecisionBy.Role,
+	}
+	return out
 }
 
 type approveRequest struct {
@@ -232,10 +249,6 @@ func (h *HITLHandler) resumeDecision(
 		return
 	}
 
-	if h.mcpClient != nil {
-		ctx = mcp.WithClient(ctx, h.mcpClient)
-	}
-
 	// 注入计划执行进度回调，供 plan_execute 实时推送 SSE 事件
 	ctx = agent.WithPlanProgressCallback(ctx, func(event string, data map[string]any) {
 		sseWrite(c, event, data)
@@ -266,9 +279,10 @@ func (h *HITLHandler) resumeDecision(
 	})
 	if resumeErr != nil {
 		logger.Warnf("HITL resume failed: %s", resumeErr.Error())
+		errorCode, message := FormatResumeFailure(resumeErr.Error())
 		sseWrite(c, "error", map[string]string{
-			"code":    "resume_failed",
-			"message": "resume execution failed",
+			"code":    errorCode,
+			"message": message,
 		})
 		sseWrite(c, "done", map[string]string{})
 		return
@@ -294,6 +308,7 @@ func (h *HITLHandler) resumeDecision(
 		}
 	}
 
+	// 恢复时使用统一 accept_edits 审批策略
 	sseWrite(c, "done", map[string]string{})
 }
 
@@ -329,10 +344,12 @@ func buildApprovalResumeContext(
 		Role:      original.Role,
 		SessionID: original.SessionID,
 	})
+	// 恢复时始终使用 accept_edits 审批策略
+	ctx = agent.WithApprovalMode(ctx, agent.ApprovalModeAcceptEdits)
+	// 恢复执行必须携带 runID，否则 ConsumeApprovalCapability 因空 RunID
+	// 返回 ErrApprovalMismatch（终态错误），导致 "batch approval was not valid"；
+	// 同时 SetPendingApproval 也因空 runID 拒绝二次中断和 ask_user_question。
 	ctx = hitl.WithRunID(ctx, payload.RunID)
-	if payload.ApprovalMode != "" {
-		ctx = agent.WithApprovalMode(ctx, agent.ApprovalMode(payload.ApprovalMode))
-	}
 	if approved {
 		ctx = hitl.WithApprovalCapability(ctx, capability)
 	} else if code == "approval_suggested" {
@@ -412,7 +429,8 @@ func (h *HITLHandler) Status(c *gin.Context) {
 		c.JSON(http.StatusForbidden, gin.H{"error": "无权查看其他用户的运行状态"})
 		return
 	}
-	c.JSON(http.StatusOK, payload)
+	// 脱敏：OriginalCaller/DecisionBy 的 SessionID 不得通过 API JSON 泄露
+	c.JSON(http.StatusOK, sanitizePayload(payload))
 }
 
 // streamResumeOutput 从 ResumeWithParams 的迭代器读取输出并通过 SSE 推送
@@ -437,27 +455,18 @@ func (h *HITLHandler) streamResumeOutput(
 
 			// 通知所有活跃 Agent 错误结束
 			for name := range tracker.active {
-				evt := map[string]any{
+				sseWrite(c, "agent_status", map[string]any{
 					"agent_name": name,
 					"status":     "error",
-				}
-				if mode, ok := h.subAgentModes[name]; ok {
-					evt["approval_mode"] = string(mode)
-				}
-				sseWrite(c, "agent_status", evt)
+				})
 			}
 
-			errMsg := FormatAgentError(event.Err.Error())
-			fullContent = errMsg
-			runes := []rune(errMsg)
-			for i := 0; i < len(runes); i += 2 {
-				end := i + 2
-				if end > len(runes) {
-					end = len(runes)
-				}
-				sseWrite(c, "token", map[string]string{"content": string(runes[i:end])})
-				time.Sleep(30 * time.Millisecond)
-			}
+			errorCode, message := FormatResumeFailure(event.Err.Error())
+			fullContent = message
+			sseWrite(c, "error", map[string]string{
+				"code":    errorCode,
+				"message": message,
+			})
 			break
 		}
 
@@ -469,15 +478,11 @@ func (h *HITLHandler) streamResumeOutput(
 			if agentName != "" && agentName != "supervisor" && !tracker.active[agentName] {
 				tracker.active[agentName] = true
 				displayName := agentDisplayName(agentName)
-				evt := map[string]any{
+				sseWrite(c, "agent_status", map[string]any{
 					"agent_name":  agentName,
 					"status":      "running",
 					"description": displayName,
-				}
-				if mode, ok := h.subAgentModes[agentName]; ok {
-					evt["approval_mode"] = string(mode)
-				}
-				sseWrite(c, "agent_status", evt)
+				})
 			}
 
 			// --- 工具调用事件 ---
@@ -499,33 +504,65 @@ func (h *HITLHandler) streamResumeOutput(
 			// --- 工具结果事件 ---
 			if mo.Role == schema.Tool && mo.ToolName != "" {
 				resultPreview := ""
+				failureCode := ""
+				failureMessage := ""
+				toolFailed := false
 				if mo.Message != nil && mo.Message.Content != "" {
 					resultPreview = mo.Message.Content
-					if len(resultPreview) > 200 {
+					failureCode, failureMessage, toolFailed = userFacingToolFailure(mo.Message.Content)
+					if toolFailed {
+						resultPreview = failureMessage
+					} else if len(resultPreview) > 200 {
 						resultPreview = resultPreview[:200] + "..."
 					}
 				}
-				sseWrite(c, "tool_result", map[string]any{
+				toolResultEvent := map[string]any{
 					"agent_name":     agentName,
 					"tool_name":      mo.ToolName,
 					"result_preview": resultPreview,
-				})
+					"failed":         toolFailed,
+				}
+				if toolFailed {
+					toolResultEvent["error_code"] = failureCode
+					toolResultEvent["message"] = failureMessage
+				}
+				sseWrite(c, "tool_result", toolResultEvent)
 
 				// 检测 Agent 结束
 				if tracker.active[mo.ToolName] {
 					delete(tracker.active, mo.ToolName)
-					evt := map[string]any{
+					status := "done"
+					if toolFailed {
+						status = "error"
+					}
+					agentStatusEvent := map[string]any{
 						"agent_name": mo.ToolName,
-						"status":     "done",
+						"status":     status,
 					}
-					if mode, ok := h.subAgentModes[mo.ToolName]; ok {
-						evt["approval_mode"] = string(mode)
+					if toolFailed {
+						agentStatusEvent["message"] = failureMessage
 					}
-					sseWrite(c, "agent_status", evt)
+					sseWrite(c, "agent_status", agentStatusEvent)
 				}
 
 				if mo.Message != nil {
 					intermediateMsgs = append(intermediateMsgs, mo.Message)
+				}
+				if toolFailed && isTerminalToolFailureCode(failureCode) {
+					for name := range tracker.active {
+						sseWrite(c, "agent_status", map[string]any{
+							"agent_name": name,
+							"status":     "error",
+							"message":    failureMessage,
+						})
+					}
+					tracker.active = make(map[string]bool)
+					fullContent = failureMessage
+					sseWrite(c, "error", map[string]string{
+						"code":    failureCode,
+						"message": failureMessage,
+					})
+					return fullContent, intermediateMsgs
 				}
 			}
 
@@ -600,7 +637,6 @@ func (h *HITLHandler) streamResumeOutput(
 					ToolName:     request.ToolName,
 					ToolArgs:     request.ToolArgs,
 					Status:       hitl.ApprovalStatusPending,
-					ApprovalMode: parentApproval.ApprovalMode,
 				}
 				if err := h.approvalStore.SavePayloadIndexed(resumeCtx, next); err != nil {
 					logger.Debugf("save subsequent approval failed: %s", err)

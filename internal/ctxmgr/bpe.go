@@ -376,14 +376,14 @@ func (t *BpeTokenizer) bpe(symbols []string) []string {
 func gpt2ByteEncoder() map[byte]rune {
 	// 可直接映射的 byte 范围
 	printable := make(map[byte]bool)
-	for b := range byte(33) - 1 + 94 { // 33..126
-		printable[33+b] = true
+	for b := 33; b <= 126; b++ { // 33..126
+		printable[byte(b)] = true
 	}
-	for b := range byte(161) - 1 + 12 { // 161..172
-		printable[161+b] = true
+	for b := 161; b <= 172; b++ { // 161..172
+		printable[byte(b)] = true
 	}
-	for b := range byte(174) - 1 + 82 { // 174..255
-		printable[174+b] = true
+	for b := 174; b <= 255; b++ { // 174..255
+		printable[byte(b)] = true
 	}
 
 	encoder := make(map[byte]rune, 256)

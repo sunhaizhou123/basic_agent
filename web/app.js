@@ -6,31 +6,11 @@ let threadId = '';
 let threadList = [];
 let sidebarCollapsed = false;
 let contextTargetId = null;
-let taskList = [];
 let pendingFiles = []; // { mimeType, data (base64), previewUrl?, name, type: 'image'|'pdf'|'docx' }
-// 每个对话线程独立的审批模式（切换线程时自动恢复该线程的模式）
-const APPROVAL_MODES = new Set(['plan', 'accept_edits', 'auto']);
-let threadApprovalModes = {};
-try {
-    const storedModes = JSON.parse(localStorage.getItem('thread_approval_modes') || '{}');
-    if (storedModes && typeof storedModes === 'object' && !Array.isArray(storedModes)) {
-        threadApprovalModes = storedModes;
-    }
-} catch (_) {}
-let approvalMode = 'plan'; // 当前活跃模式，随线程切换而变化
-
-function normalizeApprovalMode(mode) {
-    return APPROVAL_MODES.has(mode) ? mode : 'plan';
-}
-
-function getThreadApprovalMode(tid) {
-    return normalizeApprovalMode(threadApprovalModes[tid]);
-}
-function saveThreadApprovalMode(tid, mode) {
-    if (!tid) return;
-    threadApprovalModes[tid] = normalizeApprovalMode(mode);
-    localStorage.setItem('thread_approval_modes', JSON.stringify(threadApprovalModes));
-}
+// 流式对话期间缓存最后一次 context_info，流结束后才更新上下文条
+let pendingContextInfo = null;
+// 审批策略已统一为 accept_edits：所有修改操作均需审批，只读自动放行
+// 不再区分 plan/accept_edits/auto 三种模式
 
 // 每个线程独立的流状态（支持多线程并发对话）
 const threadStreamState = {}; // key: threadId, value: { isStreaming, abortController }
@@ -253,13 +233,6 @@ function setBubbleContent(bubble, text, isMarkdown) {
     document.head.appendChild(s);
 })();
 
-// ========== 技能与工具定义 ==========
-
-// 权限表从后端 Registry + ACL 的同一真实数据源加载，避免前端静态表漂移。
-let TOOLS = [];
-
-let SKILLS = [];
-
 // ========== 登录名记忆（不保存密码或会话凭据） ==========
 
 (function autoLogin() {
@@ -287,6 +260,19 @@ function clearSession() {
     currentUser = null;
 }
 
+function syncCurrentUser(user) {
+    if (!user) return;
+    currentUser = { id: user.id, name: user.name, role: user.role };
+    saveSession();
+    const username = document.getElementById('sidebar-username');
+    const avatar = document.getElementById('sidebar-avatar');
+    const role = document.getElementById('sidebar-role');
+    if (username) username.textContent = currentUser.name;
+    if (avatar) avatar.textContent = currentUser.name[0].toUpperCase();
+    if (role) role.textContent = currentUser.role;
+    applyRoleVisibility();
+}
+
 async function login() {
     const username = document.getElementById('username').value.trim();
     const password = document.getElementById('password').value.trim();
@@ -296,17 +282,12 @@ async function login() {
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || '登录失败');
         sessionId = data.session_id;
-        currentUser = data.user;
         localStorage.setItem('last_username', username);
-        saveSession();
-        document.getElementById('sidebar-username').textContent = currentUser.name;
-        document.getElementById('sidebar-avatar').textContent = currentUser.name[0].toUpperCase();
-        document.getElementById('sidebar-role').textContent = currentUser.role;
+        syncCurrentUser(data.user);
         showPage('main-page');
-        setMode(approvalMode);
         await loadThreads();
         newThread();
-        loadMemory(); loadUsers(); loadTools(); loadSkills(); loadTasks();
+        loadMemory(); loadUsers(); loadPermissions();
     } catch (e) { alert(e.message); }
 }
 
@@ -322,22 +303,17 @@ async function register() {
         if (!res.ok) throw new Error(data.error || '注册失败');
         localStorage.setItem('last_username', username);
         sessionId = data.session_id;
-        currentUser = data.user;
-        saveSession();
-        document.getElementById('sidebar-username').textContent = currentUser.name;
-        document.getElementById('sidebar-avatar').textContent = currentUser.name[0].toUpperCase();
-        document.getElementById('sidebar-role').textContent = currentUser.role;
+        syncCurrentUser(data.user);
         showPage('main-page');
-        setMode(approvalMode);
         newThread();
-        loadMemory(); loadUsers(); loadTools(); loadSkills(); loadTasks();
+        loadMemory(); loadUsers(); loadPermissions();
     } catch (e) { alert(e.message); }
 }
 
 async function logout() {
     try { await fetch(`${API}/auth/logout`, { method: 'POST', headers: { 'Authorization': `Bearer ${sessionId}` } }); } catch (_) {}
     clearSession();
-    threadList = []; taskList = [];
+    threadList = [];
     document.getElementById('password').value = '';
     showPage('login-page');
 }
@@ -350,20 +326,15 @@ async function restoreSession() {
         if (!res.ok) { clearSession(); showPage('login-page'); return; }
         const data = await res.json();
         // 用后端最新数据更新 currentUser
-        currentUser = { id: data.id, name: data.name, role: data.role };
-        saveSession();
-        document.getElementById('sidebar-username').textContent = currentUser.name;
-        document.getElementById('sidebar-avatar').textContent = currentUser.name[0].toUpperCase();
-        document.getElementById('sidebar-role').textContent = currentUser.role;
+        syncCurrentUser(data);
         showPage('main-page');
-        setMode(approvalMode);
         await loadThreads();
         if (threadList.length === 0) {
             newThread();
         } else {
             selectThread(threadList[0].id);
         }
-        loadMemory(); loadUsers(); loadTools(); loadSkills(); loadTasks();
+        loadMemory(); loadUsers(); loadPermissions();
     } catch (_) {
         clearSession();
         showPage('login-page');
@@ -378,12 +349,19 @@ function showPage(id) {
 }
 
 function switchTab(tab) {
+    // admin-only 面板：visitor 无法访问工具权限与用户权限
+    const isAdmin = currentUser && currentUser.role === 'admin';
+    if (!isAdmin && (tab === 'permissions' || tab === 'admin')) {
+        switchTab('memory');
+        return;
+    }
     document.querySelectorAll('.menu-item').forEach(m => m.classList.remove('active'));
     const el = document.querySelector(`.menu-item[data-tab="${tab}"]`);
     if (el) el.classList.add('active');
     document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
-    document.getElementById(`${tab}-panel`).classList.add('active');
-    const titles = { chat: '新对话', skills: '技能列表', tasks: '任务管理', memory: '记忆管理', admin: '用户与权限管理' };
+    const panel = document.getElementById(`${tab}-panel`);
+    if (panel) panel.classList.add('active');
+    const titles = { chat: '新对话', memory: '记忆', permissions: '工具权限', admin: '用户权限' };
     document.getElementById('topbar-title').textContent = titles[tab] || '新对话';
     if (tab === 'chat' && threadList.length > 0) {
         const cur = threadList.find(t => t.id === threadId);
@@ -391,8 +369,7 @@ function switchTab(tab) {
     }
     if (tab === 'memory') loadMemory();
     if (tab === 'admin') loadUsers();
-    if (tab === 'skills') loadSkills();
-    if (tab === 'tasks') loadTasks();
+    if (tab === 'permissions') loadPermissions();
 }
 
 // ========== 侧边栏 ==========
@@ -424,7 +401,7 @@ async function loadThreads() {
                     const hRes = await fetch(`${API}/chat/history/${t.id}`, { headers: { 'Authorization': `Bearer ${sessionId}` } });
                     const hData = await hRes.json();
                     threadMessagesCache[t.id] = (hData.messages || [])
-                        .filter(m => m.role !== 'system')
+                        .filter(m => m.role !== 'system' && m.role !== 'tool' && !(m.has_tool_calls && !(m.content && m.content.trim())))
                         .map(m => m.content || '');
                 } catch (_) {
                     threadMessagesCache[t.id] = [];
@@ -446,8 +423,7 @@ async function newThread() {
         threadId = data.thread_id;
         threadList.unshift({ id: threadId, title: '新对话', pinned: false, updated_at: 0 });
         // 新对话默认 plan 模式
-        approvalMode = getThreadApprovalMode(threadId);
-        setMode(approvalMode);
+        // approval mode unified to accept_edits
         renderHistory();
         switchTab('chat');
         switchToThreadContainer(threadId);
@@ -457,8 +433,7 @@ async function newThread() {
     } catch (e) {
         threadId = `${currentUser.id}_${Date.now()}`;
         threadList.unshift({ id: threadId, title: '新对话', pinned: false, updated_at: 0 });
-        approvalMode = getThreadApprovalMode(threadId);
-        setMode(approvalMode);
+        // approval mode unified to accept_edits
         renderHistory();
         switchTab('chat');
         switchToThreadContainer(threadId);
@@ -521,8 +496,7 @@ async function selectThread(id) {
     if (t) document.getElementById('topbar-title').textContent = t.title;
 
     // 切换线程时恢复该线程的审批模式
-    approvalMode = getThreadApprovalMode(id);
-    setMode(approvalMode);
+    // approval mode unified to accept_edits
 
     switchTab('chat');
 
@@ -581,11 +555,16 @@ async function selectThread(id) {
         // 清空并重建当前线程的容器内容
         container.innerHTML = '';
         if (data.messages && data.messages.length > 0) {
-            threadMessagesCache[id] = data.messages
-                .filter(m => m.role !== 'system')
-                .map(m => m.content || '');
-            data.messages.forEach(m => {
-                if (m.role === 'system') return;
+            // 仅保留可展示的对话消息：过滤 system、tool 结果消息，以及仅含 tool_calls
+            // 的空内容 assistant 消息（这些在流式时由独立的 tool_call/tool_result 卡片渲染，
+            // 历史加载路径不能把它们当作 markdown 气泡，否则工具输出会破坏回复的 markdown 布局）。
+            const displayable = data.messages.filter(m => {
+                if (m.role === 'system' || m.role === 'tool') return false;
+                if (m.has_tool_calls && !(m.content && m.content.trim())) return false;
+                return true;
+            });
+            threadMessagesCache[id] = displayable.map(m => m.content || '');
+            displayable.forEach(m => {
                 const div = document.createElement('div');
                 const role = m.role === 'user' ? 'user' : 'assistant';
                 div.className = `msg ${role}`;
@@ -603,6 +582,9 @@ async function selectThread(id) {
                 div.appendChild(bubble);
                 container.appendChild(div);
             });
+            if (displayable.length === 0) {
+                container.innerHTML = '<div class="welcome-msg"><div class="welcome-text">有什么我能帮你的吗？</div></div>';
+            }
         } else {
             container.innerHTML = '<div class="welcome-msg"><div class="welcome-text">有什么我能帮你的吗？</div></div>';
             threadMessagesCache[id] = [];
@@ -801,66 +783,7 @@ function renderImagePreview() {
 
 function quickSend(text) { document.getElementById('chat-input').value = text; sendMessage(); }
 
-function setMode(mode) {
-    // 三种模式互斥，始终有且仅有一种选中（不允许关闭回到空状态）
-    approvalMode = normalizeApprovalMode(mode);
-    saveThreadApprovalMode(threadId, approvalMode);
-    // 清理旧的全局存储键，避免与新的按线程存储冲突
-    localStorage.removeItem('approval_mode');
-    document.querySelectorAll('.mode-btn').forEach(b => {
-        b.classList.toggle('active', b.dataset.mode === approvalMode);
-    });
-    // 更新 input-row 边框颜色提示当前模式
-    const inputRow = document.getElementById('input-row');
-    inputRow.classList.toggle('mode-plan', approvalMode === 'plan');
-    inputRow.classList.toggle('mode-accept-edits', approvalMode === 'accept_edits');
-    inputRow.classList.toggle('mode-auto', approvalMode === 'auto');
-}
 
-// Shift+Tab 切换审批模式：plan → accept_edits → auto → plan
-const MODE_CYCLE = ['plan', 'accept_edits', 'auto'];
-const MODE_LABELS = { plan: 'PLAN', accept_edits: 'APPROVAL', auto: 'AUTO' };
-
-function setRequestModeBadge(messageEl, mode) {
-    if (!messageEl) return;
-    const effectiveMode = normalizeApprovalMode(mode);
-    messageEl.classList.add('request-mode');
-    let badge = messageEl.querySelector('.request-mode-badge');
-    if (!badge) {
-        badge = document.createElement('span');
-        badge.className = 'agent-mode-badge request-mode-badge';
-        messageEl.insertBefore(badge, messageEl.firstChild);
-    }
-    badge.classList.remove('mode-plan', 'mode-accept_edits', 'mode-auto');
-    badge.classList.add(`mode-${effectiveMode}`);
-    badge.textContent = MODE_LABELS[effectiveMode];
-    badge.title = `本次请求使用 ${effectiveMode} 模式`;
-}
-
-function cycleMode() {
-    const idx = MODE_CYCLE.indexOf(approvalMode);
-    const next = MODE_CYCLE[(idx + 1) % MODE_CYCLE.length];
-    setMode(next);
-    showModeToast(MODE_LABELS[next]);
-}
-
-// 短暂的模式切换提示（不使用 alert）
-let modeToastTimer = null;
-function showModeToast(label) {
-    let toast = document.getElementById('mode-toast');
-    if (!toast) {
-        toast = document.createElement('div');
-        toast.id = 'mode-toast';
-        toast.className = 'mode-toast';
-        document.body.appendChild(toast);
-    }
-    toast.textContent = '模式切换: ' + label;
-    toast.classList.add('visible');
-    if (modeToastTimer) clearTimeout(modeToastTimer);
-    modeToastTimer = setTimeout(() => {
-        toast.classList.remove('visible');
-    }, 1200);
-}
 
 function setStreamingUI(streaming) {
     const inputRow = document.getElementById('input-row');
@@ -902,8 +825,7 @@ async function sendMessage() {
     // 在任何 await 之前捕获本次请求的不可变线程和模式快照。
     // 后续切换线程或模式只影响下一次请求，不能改写已经发出的请求。
     const currentThreadId = threadId;
-    const requestApprovalMode = normalizeApprovalMode(approvalMode);
-    saveThreadApprovalMode(currentThreadId, requestApprovalMode);
+    const requestApprovalMode = 'accept_edits';
     const currentThreadContainer = getThreadContainer(currentThreadId);
 
     // 收集待发送文件并清空预览
@@ -916,7 +838,6 @@ async function sendMessage() {
     const welcome = currentThreadContainer.querySelector('.welcome-msg');
     if (welcome) welcome.remove();
     const userMessageEl = appendMessage('user', text, imagePreviewUrls, docNames, currentThreadContainer);
-    setRequestModeBadge(userMessageEl, requestApprovalMode);
     setStreamingUI(true);
     const chatBox = document.getElementById('chat-messages');
     let userScrolledUp = false;
@@ -935,7 +856,7 @@ async function sendMessage() {
         <div class="agent-status-header">
             <span class="mini-spinner" aria-hidden="true"></span>
             <span class="agent-status-text">正在思考…</span>
-            ${modeBadgeHTML(requestApprovalMode)}
+            
         </div>
     </div>`;
     currentThreadContainer.appendChild(thinkingEl);
@@ -969,14 +890,11 @@ async function sendMessage() {
                 message: text,
                 thread_id: currentThreadId,
                 files: files.length > 0 ? files : undefined,
-                approval_mode: requestApprovalMode
+                approval_mode: 'accept_edits'
             }),
             signal: state.abortController.signal
         });
-        const acceptedMode = res.headers.get('X-Approval-Mode');
-        if (acceptedMode) {
-            setRequestModeBadge(userMessageEl, acceptedMode);
-        }
+
         if (!res.ok) {
             thinkingEl.remove();
             const err = await res.json(); appendMessage('assistant', err.error || '请求失败', null, null, currentThreadContainer);
@@ -1069,11 +987,12 @@ async function sendMessage() {
                     if (getStreamState(currentThreadId).stopped) continue;
                     finalizeAgentActivity(thinkingEl, 'error');
                     if (!assistantEl) thinkingEl.remove();
-                    try { const e = JSON.parse(eventData); appendMessage('assistant', e.error || eventData, null, null, currentThreadContainer); } catch (_) { appendMessage('assistant', eventData, null, null, currentThreadContainer); }
+                    appendMessage('assistant', approvalFailureMessage(eventData, '操作未能完成，请调整请求后重新提交；若仍然失败，请联系管理员。'), null, null, currentThreadContainer);
                 } else if (eventType === 'context_info') {
                     try {
                         const d = JSON.parse(eventData);
-                        updateContextBar(d.tokens || 0, d.maxTokens || 200000, d.source, d.completionTokens, d.totalTokens);
+                        // 对话过程中只缓存，流结束后再更新上下文条
+                        pendingContextInfo = d;
                     } catch (_) {}
                 } else if (eventType === 'memory_updated') {
                     // 偏好变化时自动刷新面板
@@ -1113,6 +1032,12 @@ async function sendMessage() {
     st.isStreaming = false;
     st.abortController = null;
     setStreamingUI(false);
+    // 流结束：应用缓存的上下文信息
+    if (pendingContextInfo) {
+        const d = pendingContextInfo;
+        updateContextBar(d.tokens || 0, d.maxTokens || 200000, d.source, d.completionTokens, d.totalTokens);
+        pendingContextInfo = null;
+    }
 }
 
 // ========== Agent 状态卡片（Claude Code 横向紧凑风格） ==========
@@ -1122,13 +1047,12 @@ const toolCnNames = {
     read: '读取', write: '写入', batch_write: '批量写入', batch_execute: '操作批次', plan_execute: '并行计划', edit: '编辑', glob: '文件搜索',
     grep: '搜索', bash: '命令', web_fetch: '获取', web_search: '搜索',
     get_weather: '天气', calculator: '计算', notebook_edit: 'Notebook',
-    task_create: '创建任务', task_get: '获取任务', task_list: '任务列表', task_update: '更新任务',
     cron_create: '创建定时', cron_delete: '删除定时', cron_list: '定时列表',
     save_preference: '记录偏好', list_preference: '偏好列表',
-    mcp_dingtalk: '钉钉文档', mcp_wps: 'WPS文档', delete_user: '删除用户',
+    delete_user: '删除用户',
     task_output: '后台输出', task_stop: '停止', ask_user_question: '询问', agent: '子Agent',
     file_agent: '文件Agent', shell_agent: '命令Agent', web_agent: '网络Agent',
-    task_agent: '任务Agent', code_agent: '开发Agent', mcp_agent: '文档Agent',
+    task_agent: '任务Agent', code_agent: '开发Agent',
 };
 
 function getToolCn(name) { return toolCnNames[name] || name; }
@@ -1152,19 +1076,15 @@ function extractArgsPreview(argsStr) {
 // 处理 agent_status SSE 事件
 
 // 审批模式徽章 HTML（plan=蓝, accept_edits=黄, auto=绿）
-function modeBadgeHTML(mode) {
-    const labels = { plan: 'PLAN', accept_edits: 'APPROVAL', auto: 'AUTO' };
-    const label = labels[mode] || mode.toUpperCase();
-    return '<span class="agent-mode-badge mode-' + escHtml(mode) + '">' + label + '</span>';
-}
+// mode badge removed — approval modes unified
 
-function finishAgentCard(card, status, description, mode) {
+function finishAgentCard(card, status, description, failureMessage) {
     if (!card) return;
     const finalStatus = status === 'error' ? 'error' : 'done';
     const existingName = card.querySelector('.agent-line-name');
     const displayName = description || (existingName ? existingName.textContent : '') || card.dataset.agent || '';
-    const existingBadge = card.querySelector('.agent-mode-badge');
-    const modeBadge = mode ? modeBadgeHTML(mode) : (existingBadge ? existingBadge.outerHTML : '');
+    // agent-mode-badge removed
+    const modeBadge = '';
 
     card.classList.remove('running');
     card.classList.add(finalStatus);
@@ -1177,7 +1097,10 @@ function finishAgentCard(card, status, description, mode) {
     const nameEl = card.querySelector('.agent-line-name');
     if (nameEl && displayName) nameEl.textContent = displayName;
     const stateEl = card.querySelector('.agent-line-state');
-    if (stateEl) stateEl.textContent = finalStatus === 'done' ? '已完成' : '执行失败';
+    if (stateEl) {
+        stateEl.textContent = finalStatus === 'done' ? '已完成' : (failureMessage || '执行失败');
+        if (finalStatus === 'error' && failureMessage) stateEl.title = failureMessage;
+    }
 
     const pending = card.querySelectorAll('.tool-call-status.pending');
     pending.forEach(el => {
@@ -1230,7 +1153,7 @@ function handleAgentStatus(data, thinkingEl) {
     const name = data.agent_name;
     const status = data.status;
     const desc = data.description || name;
-    const modeBadge = data.approval_mode ? modeBadgeHTML(data.approval_mode) : '';
+    const modeBadge = '';
 
     if (status === 'running') {
         const header = container.querySelector('.agent-status-header');
@@ -1243,7 +1166,7 @@ function handleAgentStatus(data, thinkingEl) {
             card.setAttribute('aria-busy', 'true');
             card.innerHTML = `<span class="agent-line-icon running"></span>
                 <span class="mini-spinner" aria-hidden="true"></span>
-                <span class="agent-line-name">${escHtml(desc)}</span>${modeBadge}
+                <span class="agent-line-name">${escapeHtml(desc)}</span>${modeBadge}
                 <span class="agent-line-state">正在处理…</span>
                 <span class="agent-line-tools"></span>`;
             container.appendChild(card);
@@ -1258,7 +1181,7 @@ function handleAgentStatus(data, thinkingEl) {
         if (card) {
             // Don't overwrite a terminal state (done/error) with another terminal state
             if (card.classList.contains('done') || card.classList.contains('error')) return;
-            finishAgentCard(card, status, data.description, data.approval_mode);
+            finishAgentCard(card, status, data.description, data.message);
         }
     }
 }
@@ -1280,7 +1203,7 @@ function handleToolCall(data, thinkingEl) {
         const displayName = agentName === 'supervisor' ? '直接执行' : (data.description || agentName);
         card.innerHTML = `<span class="agent-line-icon running"></span>
             <span class="mini-spinner" aria-hidden="true"></span>
-            <span class="agent-line-name">${escHtml(displayName)}</span>
+            <span class="agent-line-name">${escapeHtml(displayName)}</span>
             <span class="agent-line-state">正在处理…</span>
             <span class="agent-line-tools"></span>`;
         const header = container.querySelector('.agent-status-header');
@@ -1299,7 +1222,7 @@ function handleToolCall(data, thinkingEl) {
     const entry = document.createElement('span');
     entry.className = 'tool-call-entry';
     entry.dataset.tool = toolName;
-    entry.innerHTML = `${escHtml(cnName)}${argsPreview ? `<span class="tool-call-args">${escHtml(argsPreview)}</span>` : ''}<span class="tool-call-status pending">⏳</span>`;
+    entry.innerHTML = `${escapeHtml(cnName)}${argsPreview ? `<span class="tool-call-args">${escapeHtml(argsPreview)}</span>` : ''}<span class="tool-call-status pending">⏳</span>`;
     toolsSpan.appendChild(entry);
 }
 
@@ -1321,16 +1244,15 @@ function handleToolResult(data, thinkingEl) {
     if (entry) {
         const statusEl = entry.querySelector('.tool-call-status');
         if (statusEl) {
-            statusEl.className = 'tool-call-status done';
-            statusEl.textContent = '✓';
+            statusEl.className = `tool-call-status ${data.failed ? 'error' : 'done'}`;
+            statusEl.textContent = data.failed ? '✗' : '✓';
         }
     }
     const stateEl = card.querySelector('.agent-line-state');
-    if (stateEl && card.classList.contains('running')) stateEl.textContent = '正在处理…';
+    if (stateEl && card.classList.contains('running')) {
+        stateEl.textContent = data.failed ? (data.message || '执行失败') : '正在处理…';
+    }
 }
-
-// 简单 HTML 转义
-function escHtml(s) { return escapeHtml(s); }
 
 // ========== 计划执行进度卡片 ==========
 
@@ -1338,15 +1260,9 @@ function handlePlanEvent(eventType, data, thinkingEl) {
     const container = thinkingEl.querySelector('.agent-status-container');
     if (!container) return;
 
-    if (eventType === 'plan_level_started' || eventType === 'plan_level_completed') {
-        handlePlanLevelEvent(eventType, data, container);
-    } else if (eventType === 'plan_step_started' || eventType === 'plan_step_completed') {
+    if (eventType === 'plan_step_started' || eventType === 'plan_step_completed') {
         handlePlanStepEvent(eventType, data, container);
     }
-}
-
-function handlePlanLevelEvent(eventType, data, container) {
-    // Level events are informational; we don't need a separate UI element
 }
 
 function handlePlanStepEvent(eventType, data, container) {
@@ -1409,7 +1325,7 @@ function createPlanStepElement(data) {
     const el = document.createElement('div');
     el.className = 'plan-step';
     el.dataset.stepId = data.step_id || '';
-    el.innerHTML = `<span class="plan-step-name">${escHtml(cnName)}</span>${desc ? `<span class="plan-step-desc">${escHtml(desc)}</span>` : ''}<span class="plan-step-status">⏳</span>`;
+    el.innerHTML = `<span class="plan-step-name">${escapeHtml(cnName)}</span>${desc ? `<span class="plan-step-desc">${escapeHtml(desc)}</span>` : ''}<span class="plan-step-status">⏳</span>`;
     return el;
 }
 
@@ -1528,6 +1444,7 @@ function showApprovalCard(runId, description, targetThreadId, presentation) {
 async function handleApproval(runId, approved) {
     const card = document.getElementById(`approval-${runId}`);
     if (!card) return;
+    // 防御性检查：确保审批卡片在 fetch 前仍在 DOM 中
     const approvalThreadContainer = card.closest('.thread-messages') || getThreadContainer(threadId);
     const approvalThreadId = approvalThreadContainer.dataset.threadId || threadId;
 
@@ -1564,10 +1481,11 @@ async function handleApproval(runId, approved) {
         });
 
         if (!res.ok) {
-            const data = await res.json();
+            const data = await res.json().catch(() => ({}));
+            const message = userFacingFailureMessage(data, '审批请求未被接受，本次操作未执行。请刷新页面后重试。');
             inner.innerHTML = `
-                <div class="approval-header" style="color:var(--danger)">操作失败</div>
-                <div class="approval-body"><div class="approval-row"><span class="approval-value">${escapeHtml(data.error || '未知错误')}</span></div></div>
+                <div class="approval-header" style="color:var(--danger)">审批未完成</div>
+                <div class="approval-body"><div class="approval-row"><span class="approval-value">${escapeHtml(message)}</span></div></div>
             `;
             return;
         }
@@ -1577,9 +1495,10 @@ async function handleApproval(runId, approved) {
         const decoder = new TextDecoder();
         let fullContent = '';
         let buffer = '';
-        let assistantEl = null;
-        let interrupted = false;
-        let streamFailed = false;
+		let assistantEl = null;
+		let interrupted = false;
+		let streamFailed = false;
+        let failureMessage = '';
 
         while (true) {
             const { done, value } = await reader.read();
@@ -1623,12 +1542,12 @@ async function handleApproval(runId, approved) {
                                 statusDiv = document.createElement('div');
                                 statusDiv.className = 'msg assistant agent-status-inline';
                                 statusDiv.dataset.agentResume = agentName;
-                                const modeBadge = d.approval_mode ? modeBadgeHTML(d.approval_mode) : '';
+                                const modeBadge = '';
                                 statusDiv.innerHTML = `<div class="agent-status-container">
-                                    <div class="agent-card running" data-agent="${escHtml(agentName)}" aria-busy="true">
+                                    <div class="agent-card running" data-agent="${escapeHtml(agentName)}" aria-busy="true">
                                         <span class="agent-line-icon running"></span>
                                         <span class="mini-spinner" aria-hidden="true"></span>
-                                        <span class="agent-line-name">${escHtml(d.description || agentName)}</span>${modeBadge}
+                                        <span class="agent-line-name">${escapeHtml(d.description || agentName)}</span>${modeBadge}
                                         <span class="agent-line-state">正在处理…</span>
                                         <span class="agent-line-tools"></span>
                                     </div>
@@ -1641,7 +1560,7 @@ async function handleApproval(runId, approved) {
                             const el = findLatestResumeAgentStatus(approvalThreadContainer, agentName, true)
                                 || findLatestResumeAgentStatus(approvalThreadContainer, agentName, false);
                             if (el) {
-                                finishAgentCard(el.querySelector('.agent-card'), d.status, d.description, d.approval_mode);
+                                finishAgentCard(el.querySelector('.agent-card'), d.status, d.description);
                             }
                         }
                     } catch (_) {}
@@ -1662,8 +1581,8 @@ async function handleApproval(runId, approved) {
                                 entry.className = 'tool-call-entry';
                                 entry.dataset.tool = d.tool_name;
                                 const argsPreview = extractArgsPreview(d.tool_args || '');
-                                entry.innerHTML = `${escHtml(cnName)}
-                                    ${argsPreview ? `<span class="tool-call-args">${escHtml(argsPreview)}</span>` : ''}
+                                entry.innerHTML = `${escapeHtml(cnName)}
+                                    ${argsPreview ? `<span class="tool-call-args">${escapeHtml(argsPreview)}</span>` : ''}
                                     <span class="tool-call-status pending">⏳</span>`;
                                 toolsDiv.appendChild(entry);
                             }
@@ -1701,22 +1620,23 @@ async function handleApproval(runId, approved) {
                         const d = JSON.parse(eventData);
                         showApprovalCard(d.run_id, d.description || '未知操作', approvalThreadId, d.presentation);
                     } catch (_) {}
+                    // 级联中断：立即停止处理当前流，新审批卡片已渲染
+                    break;
                 } else if (eventType === 'done') {
-                    if (!interrupted) {
+                    if (!interrupted && !streamFailed) {
                         finishRunningAgentCards(approvalThreadContainer, 'done');
                     }
                 } else if (eventType === 'error') {
                     if (getStreamState(approvalThreadId).stopped) continue;
                     streamFailed = true;
                     finishRunningAgentCards(approvalThreadContainer, 'error');
-                    if (approved && actions) {
-                        actions.innerHTML = '<span class="approval-decision rejected">执行失败</span>';
+                    failureMessage = approvalFailureMessage(eventData);
+                    if (header) {
+                        header.textContent = '执行未完成';
+                        header.style.color = 'var(--danger)';
                     }
-                    try {
-                        const e = JSON.parse(eventData);
-                        appendMessage('assistant', e.error || e.message || eventData, null, null, approvalThreadContainer);
-                    } catch (_) {
-                        appendMessage('assistant', eventData, null, null, approvalThreadContainer);
+                    if (approved && actions) {
+                        actions.innerHTML = approvalFailureHTML(failureMessage);
                     }
                 } else if (eventType === 'memory_updated') {
                     loadMemory();
@@ -1727,19 +1647,44 @@ async function handleApproval(runId, approved) {
             finishRunningAgentCards(approvalThreadContainer, streamFailed ? 'error' : 'done');
             if (approved && actions) {
                 actions.innerHTML = streamFailed
-                    ? '<span class="approval-decision rejected">执行失败</span>'
+                    ? approvalFailureHTML(failureMessage)
                     : '<span class="approval-decision accepted">操作已执行完成</span>';
             }
         }
         // 审批恢复流结束，强制渲染最终内容
         flushStreamRender();
     } catch (e) {
+        console.error('审批恢复请求失败:', e);
         finishRunningAgentCards(approvalThreadContainer, 'error');
         inner.innerHTML = `
-            <div class="approval-header" style="color:var(--danger)">操作失败</div>
-            <div class="approval-body"><div class="approval-row"><span class="approval-value">${escapeHtml(e.message)}</span></div></div>
+            <div class="approval-header" style="color:var(--danger)">无法确认执行结果</div>
+            <div class="approval-body"><div class="approval-row"><span class="approval-value">审批恢复连接已中断，请刷新页面后检查任务状态。</span></div></div>
         `;
     }
+}
+
+function userFacingFailureMessage(data, fallback) {
+    const candidate = data && typeof data === 'object'
+        ? [data.message, data.error].find(value => typeof value === 'string' && value.trim())
+        : '';
+    const message = candidate ? candidate.trim() : '';
+    return message && /[\u3400-\u9fff]/u.test(message) ? message : fallback;
+}
+
+function approvalFailureMessage(eventData, fallback = '审批后的执行未能完成，本次操作未执行。请重新发起任务；若仍然失败，请联系管理员。') {
+    try {
+        const data = JSON.parse(eventData);
+        return userFacingFailureMessage(data, fallback);
+    } catch (_) {
+        return fallback;
+    }
+}
+
+function approvalFailureHTML(message) {
+    return `<span class="approval-decision rejected approval-failure">
+        <span class="approval-failure-title">本次操作未执行</span>
+        <span class="approval-failure-detail">${escapeHtml(message || '审批后的执行未能完成。')}</span>
+    </span>`;
 }
 
 async function handleSuggestion(runId, feedback) {
@@ -1772,10 +1717,11 @@ async function handleSuggestion(runId, feedback) {
         });
 
         if (!res.ok) {
-            const data = await res.json();
+            const data = await res.json().catch(() => ({}));
+            const message = userFacingFailureMessage(data, '建议未能提交，请刷新页面后重试。');
             inner.innerHTML = `
-                <div class="approval-header" style="color:var(--danger)">操作失败</div>
-                <div class="approval-body"><div class="approval-row"><span class="approval-value">${escapeHtml(data.error || '未知错误')}</span></div></div>
+                <div class="approval-header" style="color:var(--danger)">建议未提交</div>
+                <div class="approval-body"><div class="approval-row"><span class="approval-value">${escapeHtml(message)}</span></div></div>
             `;
             return;
         }
@@ -1829,12 +1775,12 @@ async function handleSuggestion(runId, feedback) {
                                 statusDiv = document.createElement('div');
                                 statusDiv.className = 'msg assistant agent-status-inline';
                                 statusDiv.dataset.agentResume = agentName;
-                                const modeBadge = d.approval_mode ? modeBadgeHTML(d.approval_mode) : '';
+                                const modeBadge = '';
                                 statusDiv.innerHTML = `<div class="agent-status-container">
-                                    <div class="agent-card running" data-agent="${escHtml(agentName)}" aria-busy="true">
+                                    <div class="agent-card running" data-agent="${escapeHtml(agentName)}" aria-busy="true">
                                         <span class="agent-line-icon running"></span>
                                         <span class="mini-spinner" aria-hidden="true"></span>
-                                        <span class="agent-line-name">${escHtml(d.description || agentName)}</span>${modeBadge}
+                                        <span class="agent-line-name">${escapeHtml(d.description || agentName)}</span>${modeBadge}
                                         <span class="agent-line-state">正在处理…</span>
                                         <span class="agent-line-tools"></span>
                                     </div>
@@ -1847,7 +1793,7 @@ async function handleSuggestion(runId, feedback) {
                             const el = findLatestResumeAgentStatus(approvalThreadContainer, agentName, true)
                                 || findLatestResumeAgentStatus(approvalThreadContainer, agentName, false);
                             if (el) {
-                                finishAgentCard(el.querySelector('.agent-card'), d.status, d.description, d.approval_mode);
+                                finishAgentCard(el.querySelector('.agent-card'), d.status, d.description);
                             }
                         }
                     } catch (_) {}
@@ -1858,17 +1804,14 @@ async function handleSuggestion(runId, feedback) {
                         const el = findLatestResumeAgentStatus(approvalThreadContainer, agentName, true)
                             || findLatestResumeAgentStatus(approvalThreadContainer, agentName, false);
                         if (el) {
-                            const toolsDiv = el.querySelector('.agent-card-tools');
+                            const toolsDiv = el.querySelector('.agent-line-tools');
                             if (toolsDiv) {
-                                const entry = document.createElement('div');
+                                const entry = document.createElement('span');
                                 entry.className = 'tool-call-entry';
                                 entry.dataset.tool = d.tool_name;
                                 const cnName = getToolCn(d.tool_name);
                                 const argsPreview = extractArgsPreview(d.tool_args || '');
-                                entry.innerHTML = `<span class="tool-call-icon">🔧</span>
-                                    <span class="tool-call-name">${escHtml(cnName)}</span>
-                                    ${argsPreview ? `<span class="tool-call-args">${escHtml(argsPreview)}</span>` : ''}
-                                    <span class="tool-call-status done">✓</span>`;
+                                entry.innerHTML = `${escapeHtml(cnName)}${argsPreview ? `<span class="tool-call-args">${escapeHtml(argsPreview)}</span>` : ''}<span class="tool-call-status done">✓</span>`;
                                 toolsDiv.appendChild(entry);
                             }
                         }
@@ -1882,6 +1825,8 @@ async function handleSuggestion(runId, feedback) {
                     } catch (_) {
                         appendMessage('system', 'Agent 请求审批', null, null, approvalThreadContainer);
                     }
+                    // 级联中断：立即停止处理当前流，新审批卡片已渲染
+                    break;
                 } else if (eventType === 'error') {
                     streamFailed = true;
                     try {
@@ -1895,7 +1840,8 @@ async function handleSuggestion(runId, feedback) {
                 } else if (eventType === 'context_info') {
                     try {
                         const d = JSON.parse(eventData);
-                        updateContextBar(d);
+                        // 审批恢复流中也只缓存，流结束后再更新
+                        pendingContextInfo = d;
                     } catch (_) {}
                 }
             }
@@ -1909,11 +1855,18 @@ async function handleSuggestion(runId, feedback) {
             }
         }
         flushStreamRender();
+        // 审批恢复流结束：应用缓存的上下文信息
+        if (pendingContextInfo) {
+            const d = pendingContextInfo;
+            updateContextBar(d.tokens || 0, d.maxTokens || 200000, d.source, d.completionTokens, d.totalTokens);
+            pendingContextInfo = null;
+        }
     } catch (e) {
+        console.error('审批建议请求失败:', e);
         finishRunningAgentCards(approvalThreadContainer, 'error');
         inner.innerHTML = `
-            <div class="approval-header" style="color:var(--danger)">操作失败</div>
-            <div class="approval-body"><div class="approval-row"><span class="approval-value">${escapeHtml(e.message)}</span></div></div>
+            <div class="approval-header" style="color:var(--danger)">无法确认建议状态</div>
+            <div class="approval-body"><div class="approval-row"><span class="approval-value">连接已中断，请刷新页面后检查状态。</span></div></div>
         `;
     }
 }
@@ -2022,141 +1975,6 @@ function findByDataset(root, selector, key, value) {
     return findAllByDataset(root, selector, key, value)[0] || null;
 }
 
-// ========== 技能 ==========
-
-async function loadSkills() {
-    const list = document.getElementById('skills-list');
-    try {
-        const res = await fetch(`${API}/skills`, { headers: { 'Authorization': `Bearer ${sessionId}` } });
-        if (res.ok) {
-            const data = await res.json();
-            SKILLS = (data.skills || []).map(s => ({
-                name: s.name, label: s.description, desc: s.description
-            }));
-        }
-    } catch (_) {}
-    if (SKILLS.length === 0) {
-        list.innerHTML = '<div class="empty-state">暂无技能</div>';
-        return;
-    }
-    list.innerHTML = SKILLS.map(s => `
-        <div class="skill-card" onclick="invokeSkill('${s.name}')">
-            <div class="skill-header">
-                <span class="skill-name">${escapeHtml(s.label)}</span>
-                <span class="skill-cmd">/${s.name}</span>
-            </div>
-            <div class="skill-desc">${escapeHtml(s.desc)}</div>
-        </div>
-    `).join('');
-}
-
-function invokeSkill(name) {
-    const input = document.getElementById('chat-input');
-    input.value = `/${name} `;
-    switchTab('chat');
-    input.focus();
-}
-
-// ========== 任务 ==========
-
-async function loadTasks() {
-    const list = document.getElementById('task-list');
-    try {
-        const res = await fetch(`${API}/tasks`, { headers: { 'Authorization': `Bearer ${sessionId}` } });
-        if (res.ok) {
-            const data = await res.json();
-            taskList = data || [];
-        }
-    } catch (_) {}
-    renderTasks();
-}
-
-function renderTasks() {
-    const list = document.getElementById('task-list');
-    if (!taskList || taskList.length === 0) {
-        list.innerHTML = '<div class="empty-state">暂无任务</div>';
-        return;
-    }
-    list.innerHTML = taskList.map(t => {
-        const safeStatus = ['pending', 'in_progress', 'completed', 'deleted'].includes(t.status) ? t.status : 'unknown';
-        return `
-        <div class="task-item" data-id="${escapeAttribute(t.id)}">
-            <div class="task-header">
-                <span class="task-subject">${escapeHtml(t.subject)}</span>
-                <span class="status-badge ${safeStatus}">${escapeHtml(statusLabel(t.status))}</span>
-            </div>
-            <div class="task-detail hidden">
-                <div class="task-desc">${escapeHtml(t.description || '无描述')}</div>
-                <div class="task-actions">
-                    ${t.status === 'pending' ? '<button class="btn-task-action btn-start" data-action="in_progress">开始</button>' : ''}
-                    ${t.status === 'in_progress' ? '<button class="btn-task-action btn-complete" data-action="completed">完成</button>' : ''}
-                    ${t.status !== 'deleted' ? '<button class="btn-task-action btn-delete-task" data-action="deleted">删除</button>' : ''}
-                </div>
-            </div>
-        </div>
-    `;}).join('');
-    list.querySelectorAll('.task-item').forEach(item => {
-        const id = item.dataset.id || '';
-        item.querySelector('.task-header')?.addEventListener('click', () => toggleTaskDetail(id));
-        item.querySelectorAll('[data-action]').forEach(button => {
-            button.addEventListener('click', () => updateTaskStatus(id, button.dataset.action));
-        });
-    });
-}
-
-function statusLabel(status) {
-    const map = { pending: '待处理', in_progress: '进行中', completed: '已完成', deleted: '已删除' };
-    return map[status] || status;
-}
-
-function toggleTaskDetail(id) {
-    const item = findByDataset(document.getElementById('task-list'), '.task-item', 'id', id);
-    const el = item?.querySelector('.task-detail');
-    if (el) el.classList.toggle('hidden');
-}
-
-async function createTask() {
-    const subject = document.getElementById('task-subject').value.trim();
-    const description = document.getElementById('task-desc').value.trim();
-    if (!subject) { alert('请输入任务标题'); return; }
-    try {
-        const res = await fetch(`${API}/tasks`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${sessionId}` },
-            body: JSON.stringify({ subject, description })
-        });
-        if (res.ok) {
-            const data = await res.json();
-            taskList.unshift(data);
-        } else {
-            taskList.unshift({ id: `local_${Date.now()}`, subject, description, status: 'pending' });
-        }
-    } catch (_) {
-        taskList.unshift({ id: `local_${Date.now()}`, subject, description, status: 'pending' });
-    }
-    document.getElementById('task-subject').value = '';
-    document.getElementById('task-desc').value = '';
-    renderTasks();
-}
-
-async function updateTaskStatus(id, newStatus) {
-    try {
-        const res = await fetch(`${API}/tasks/${id}`, {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${sessionId}` },
-            body: JSON.stringify({ status: newStatus })
-        });
-        if (res.ok) {
-            const t = taskList.find(t => t.id === id);
-            if (t) t.status = newStatus;
-        }
-    } catch (_) {
-        const t = taskList.find(t => t.id === id);
-        if (t) t.status = newStatus;
-    }
-    renderTasks();
-}
-
 // ========== 偏好与记忆 ==========
 
 async function loadMemory() {
@@ -2194,15 +2012,17 @@ function renderOtherMemories(memories) {
         return;
     }
     const categoryLabels = { fact: '事实', history: '历史', workflow: '习惯' };
+    const isAdmin = currentUser && currentUser.role === 'admin';
     otherList.innerHTML = memories.map(item => {
         const parts = memoryKeyParts(item);
         const category = parts.category || item.type || 'memory';
         const label = categoryLabels[category] || category;
         const key = parts.key || item.summary || item.id;
+        const deleteBtn = isAdmin ? '<button class="pref-delete-btn memory-delete-btn" title="删除">🗑️</button>' : '';
         return `<div class="mem-item" data-memory-id="${escapeAttribute(item.id || '')}">
             <div class="mem-key">${escapeHtml(label)} · ${escapeHtml(key)}</div>
             <div class="mem-val">${escapeHtml(item.content || '')}</div>
-            <button class="pref-delete-btn memory-delete-btn" title="删除">🗑️</button>
+            ${deleteBtn}
         </div>`;
     }).join('');
     otherList.querySelectorAll('.mem-item').forEach(item => {
@@ -2223,18 +2043,20 @@ function renderPreferences(memories) {
         dietary_preference: '饮食偏好', communication_style: '沟通风格', preferred_output_format: '输出格式',
         preferred_editor: '编辑器', preferred_os: '操作系统'
     };
+    const isAdmin = currentUser && currentUser.role === 'admin';
     list.innerHTML = memories.map(item => {
         const parts = memoryKeyParts(item);
         const key = parts.key || item.summary || '自动偏好';
         const prefix = parts.category === 'habit' ? '习惯 · ' : '';
         const label = prefix + (categoryLabels[key] || key);
+        const actionsHtml = isAdmin ? `<div class="pref-actions">
+                <button class="pref-edit-btn" title="编辑">✏️</button>
+                <button class="pref-delete-btn" title="删除">🗑️</button>
+            </div>` : '';
         return `<div class="pref-item" data-memory-id="${escapeAttribute(item.id || '')}">
             <div class="pref-category">${escapeHtml(label)}</div>
             <div class="pref-value">${escapeHtml(item.content || '')}</div>
-            <div class="pref-actions">
-                <button class="pref-edit-btn" title="编辑">✏️</button>
-                <button class="pref-delete-btn" title="删除">🗑️</button>
-            </div>
+            ${actionsHtml}
         </div>`;
     }).join('');
     list.querySelectorAll('.pref-item').forEach(item => {
@@ -2365,61 +2187,141 @@ async function loadUsers() {
             select.addEventListener('change', () => changeRole(select.dataset.userId || '', select.value));
         });
     } catch (e) { console.error('加载用户失败:', e); }
-    renderPermTable();
-}
-
-async function loadTools() {
-    try {
-        const res = await fetch(`${API}/tools`, { headers: { 'Authorization': `Bearer ${sessionId}` } });
-        if (!res.ok) throw new Error('工具策略加载失败');
-        const data = await res.json();
-        TOOLS = Array.isArray(data.tools) ? data.tools : [];
-    } catch (e) {
-        TOOLS = [];
-        console.error('加载工具策略失败:', e);
-    }
-    renderPermTable();
-}
-
-function renderPermTable() {
-    const tbody = document.getElementById('perm-table-body');
-    if (!tbody) return;
-    if (TOOLS.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="5" class="empty-state">工具策略尚未加载</td></tr>';
-        return;
-    }
-    tbody.innerHTML = TOOLS.map(t => {
-        const allowed = new Set(Array.isArray(t.allowed_roles) ? t.allowed_roles : []);
-        const roleCell = role => allowed.has(role) ? '<td class="yes">&#x2705;</td>' : '<td class="no">&#x274C;</td>';
-        const adminCell = roleCell('admin');
-        const visitorCell = roleCell('visitor');
-        let hitlLabel = '&#x2014;';
-        if (t.hitl_required || (t.destructive && !t.hitl_admin_skip)) hitlLabel = '&#x5168;&#x90E8;';
-        else if (t.hitl_admin_skip) hitlLabel = '&#x975E; admin';
-        const hitlCell = hitlLabel === '&#x2014;' ? `<td>${hitlLabel}</td>` : `<td class="hitl">${hitlLabel}</td>`;
-        const typeLabel = t.read_only ? '&#x53EA;&#x8BFB;' : t.safe_write ? '&#x4F4E;&#x98CE;&#x9669;&#x5199;' : t.destructive ? '&#x5371;&#x9669;' : '&#x53D7;&#x9650;&#x5199;';
-        const typeClass = t.read_only ? 'readonly' : t.destructive ? 'destructive' : '';
-        const typeCell = `<td class="${typeClass}">${typeLabel}</td>`;
-        return `<tr><td>${escapeHtml(t.description || t.name)} <span class="tool-id">${escapeHtml(t.name)}</span></td>${adminCell}${visitorCell}${hitlCell}${typeCell}</tr>`;
-    }).join('');
 }
 
 async function changeRole(userId, newRole) {
-    try { const res = await fetch(`${API}/users/${userId}/role`, { method: 'PUT', headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${sessionId}` }, body: JSON.stringify({ role: newRole }) }); const data = await res.json(); alert(data.message || '已更新'); loadUsers(); } catch (e) { alert('更新失败: ' + e.message); }
+    try {
+        const res = await fetch(`${API}/users/${userId}/role`, { method: 'PUT', headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${sessionId}` }, body: JSON.stringify({ role: newRole }) });
+        const data = await res.json();
+        if (!res.ok) { alert(data.error || '更新失败'); loadUsers(); return; }
+        const updatedUser = data.user || { ...currentUser, id: userId, role: newRole };
+        const isCurrentUser = data.is_current_user === true ||
+            (currentUser && String(currentUser.id) === String(updatedUser.id));
+        // 先同步 UI，再显示成功提示；同步 alert 会阻塞后续脚本执行。
+        if (isCurrentUser) {
+            syncCurrentUser(updatedUser);
+        } else {
+            loadUsers();
+        }
+        alert(data.message || '已更新');
+    } catch (e) { alert('更新失败: ' + e.message); }
 }
 
-// 页面加载时自动恢复会话和模式选择
+
+
+// ========== 权限管理 ==========
+
+let PERM_TOOLS = [];
+
+async function loadPermissions() {
+    try {
+        const res = await fetch(`${API}/tools/permissions`, { headers: { 'Authorization': `Bearer ${sessionId}` } });
+        if (!res.ok) throw new Error('权限数据加载失败');
+        const data = await res.json();
+        PERM_TOOLS = Array.isArray(data.tools) ? data.tools : [];
+    } catch (e) {
+        PERM_TOOLS = [];
+        console.error('加载权限数据失败:', e);
+    }
+    renderPermissionsTable();
+}
+
+function renderPermissionsTable() {
+    const tbody = document.getElementById('perm-manage-body');
+    if (!tbody) return;
+    const emptyHtml = '<tr><td colspan="5" class="empty-state">权限数据尚未加载</td></tr>';
+    if (PERM_TOOLS.length === 0) {
+        tbody.innerHTML = emptyHtml;
+        return;
+    }
+    const isAdmin = currentUser && currentUser.role === 'admin';
+    const rowsHtml = PERM_TOOLS.map(t => {
+        const perms = t.permissions || {};
+        const adminAllowed = perms.admin !== false;
+        const visitorAllowed = perms.visitor !== false;
+        let adminCell;
+        let visitorCell;
+        if (isAdmin) {
+            const adminChecked = adminAllowed ? ' checked' : '';
+            adminCell = `<td class="perm-toggle"><label class="switch"><input type="checkbox" data-tool="${escapeHtml(t.name)}" data-role="admin"${adminChecked} onchange="togglePermission(this)"><span class="slider"></span></label></td>`;
+            const visitorChecked = visitorAllowed ? ' checked' : '';
+            visitorCell = `<td class="perm-toggle"><label class="switch"><input type="checkbox" data-tool="${escapeHtml(t.name)}" data-role="visitor"${visitorChecked} onchange="togglePermission(this)"><span class="slider"></span></label></td>`;
+        } else {
+            adminCell = adminAllowed ? '<td class="yes">&#x2705;</td>' : '<td class="no">&#x274C;</td>';
+            visitorCell = visitorAllowed ? '<td class="yes">&#x2705;</td>' : '<td class="no">&#x274C;</td>';
+        }
+        const needApproval = !t.read_only;
+        const approvalCell = needApproval ? '<td class="hitl">需要审批</td>' : '<td class="no-approval">无需审批</td>';
+        const typeLabel = t.read_only ? '只读' : '写入';
+        const typeClass = t.read_only ? 'readonly' : 'write';
+        const typeCell = `<td class="perm-type ${typeClass}">${typeLabel}</td>`;
+        return `<tr><td>${escapeHtml(t.description || t.name)} <span class="tool-id">${escapeHtml(t.name)}</span></td>${adminCell}${visitorCell}${typeCell}${approvalCell}</tr>`;
+    }).join('');
+    tbody.innerHTML = rowsHtml;
+}
+
+async function togglePermission(checkbox) {
+    const toolName = checkbox.dataset.tool;
+    const role = checkbox.dataset.role;
+    const allowed = checkbox.checked;
+    // Find the default permission for this tool+role to detect if we're reverting
+    const tool = PERM_TOOLS.find(t => t.name === toolName);
+    const defaultPerms = tool && tool.default_permissions || {};
+    const isDefault = defaultPerms[role] === allowed;
+    try {
+        if (isDefault) {
+            // Toggle returned to default — delete the override so the default ACL applies
+            const res = await fetch(`${API}/tools/permissions/${encodeURIComponent(toolName)}/roles/${role}`, {
+                method: 'DELETE',
+                headers: { 'Authorization': `Bearer ${sessionId}` }
+            });
+            if (!res.ok && res.status !== 404) {
+                const err = await res.json();
+                checkbox.checked = !allowed;
+                alert(err.error || '恢复默认失败');
+                return;
+            }
+        } else {
+            const res = await fetch(`${API}/tools/permissions/${encodeURIComponent(toolName)}/roles/${role}`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${sessionId}` },
+                body: JSON.stringify({ allowed })
+            });
+            if (!res.ok) {
+                const err = await res.json();
+                checkbox.checked = !allowed;
+                alert(err.error || '更新失败');
+                return;
+            }
+        }
+        loadPermissions();
+    } catch (e) {
+        checkbox.checked = !allowed;
+        alert('更新失败: ' + e.message);
+    }
+}
+
+
+// 页面加载时自动恢复会话
 // 清理旧版本遗留的全局审批模式键
 localStorage.removeItem('approval_mode');
 restoreSession();
-setMode(approvalMode);
+
+// 根据 current user 角色控制 admin-only 元素可见性
+function applyRoleVisibility() {
+    const isAdmin = currentUser && currentUser.role === 'admin';
+    document.querySelectorAll('.admin-only').forEach(el => {
+        el.hidden = !isAdmin;
+    });
+    const activePanel = document.querySelector('.panel.active');
+    if (!isAdmin && activePanel && (activePanel.id === 'permissions-panel' || activePanel.id === 'admin-panel')) {
+        switchTab('memory');
+    }
+}
 
 // 聊天输入栏键盘事件处理
 function handleChatInputKey(e) {
     if (e.key === 'Enter' && !e.shiftKey) {
         sendMessage();
-    } else if (e.key === 'Tab' && e.shiftKey) {
-        e.preventDefault();
-        cycleMode();
     }
 }

@@ -7,8 +7,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/components/model"
@@ -16,22 +16,129 @@ import (
 	"github.com/cloudwego/eino/schema"
 )
 
-// SubAgentConfig 子 Agent 配置
-type SubAgentConfig struct {
-	Name          string
-	Description   string
-	SystemPrompt  string
+// SubAgentTypeSpec 定义一种子 Agent 类型（不是实例）。
+// 每次调用自动创建独立实例，支持同一类型并行运行多个实例。
+type SubAgentTypeSpec struct {
+	Name          string        // 工具名："explorer_agent"（无 _1/_2 后缀）
+	DisplayName   string        // 前端显示名："Explorer"
+	Description   string        // LLM 可见的工具描述
+	SystemPrompt  string        // 子 Agent 系统指令
 	Tools         []tool.BaseTool
-	ApprovalMode  ApprovalMode // 子 Agent 独立审批模式；空字符串 = 继承请求级别模式
-	MaxIterations int          // 子 Agent 独立最大迭代次数；0 = 继承 Supervisor 的 maxIter
+	MaxIterations int           // 子 Agent 最大迭代次数；0 = 继承 Supervisor
+	MaxConcurrent int           // 该类型最大并发实例数；0 = 不限
 }
 
-// approvalModeTool 在将上下文传递给内部工具前注入指定的 ApprovalMode。
-// mode 为空时是透明透传，不增加包装开销。
-type approvalModeTool struct {
-	inner tool.InvokableTool
-	mode  ApprovalMode
+// ---------------------------------------------------------------------------
+// onDemandAgentTool: 按需创建子 Agent 实例的工具包装
+// ---------------------------------------------------------------------------
+
+type onDemandAgentTool struct {
+	spec        *SubAgentTypeSpec
+	chatModel   model.BaseChatModel
+	executor    *ToolExecutor
+	typeSlots   chan struct{} // per-type 并发信号量
+	instanceSeq atomic.Int64  // 单调递增实例计数器
 }
+
+func newOnDemandAgentTool(spec *SubAgentTypeSpec, chatModel model.BaseChatModel, executor *ToolExecutor) *onDemandAgentTool {
+	var slots chan struct{}
+	if spec.MaxConcurrent > 0 {
+		slots = make(chan struct{}, spec.MaxConcurrent)
+		for i := 0; i < spec.MaxConcurrent; i++ {
+			slots <- struct{}{}
+		}
+	}
+	return &onDemandAgentTool{
+		spec:      spec,
+		chatModel: chatModel,
+		executor:  executor,
+		typeSlots: slots,
+	}
+}
+
+func (t *onDemandAgentTool) Info(_ context.Context) (*schema.ToolInfo, error) {
+	return &schema.ToolInfo{
+		Name: t.spec.Name,
+		Desc: t.spec.Description,
+		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
+			"request": {
+				Type:     schema.String,
+				Desc:     "委派给该子 Agent 的任务描述",
+				Required: true,
+			},
+		}),
+	}, nil
+}
+
+func (t *onDemandAgentTool) InvokableRun(ctx context.Context, arguments string, opts ...tool.Option) (string, error) {
+	// 获取 per-type 并发槽位
+	if t.typeSlots != nil {
+		select {
+		case <-t.typeSlots:
+			defer func() { t.typeSlots <- struct{}{} }()
+		case <-ctx.Done():
+			// 上下文已取消（用户中断或超时）：传播取消而非返回"繁忙"成功消息，
+			// 否则 LLM 会把取消误判为正常工具结果。
+			return "", ctx.Err()
+		default:
+			return fmt.Sprintf("%s 的所有实例均繁忙，请稍后重试", t.spec.DisplayName), nil
+		}
+	}
+
+	// 分配唯一实例名
+	seq := t.instanceSeq.Add(1)
+	instanceName := fmt.Sprintf("%s#%d", t.spec.Name, seq)
+
+	// 构建子 Agent 的工具集（含 batch/plan 扩展和审批模式注入）
+	subTools := append([]tool.BaseTool(nil), t.spec.Tools...)
+	prompt := t.spec.SystemPrompt
+
+	if batchTool, batchEnabled, err := newScopedBatchExecuteTool(t.executor, t.spec.Tools); err == nil && batchEnabled {
+		subTools = append(subTools, batchTool)
+		prompt = appendBatchExecutionInstruction(prompt)
+		subTools = wrapToolsWithBatchRequirement(subTools)
+	}
+	if planTool, planEnabled, err := newScopedPlanExecuteTool(t.executor, t.spec.Tools); err == nil && planEnabled {
+		subTools = append(subTools, planTool)
+		prompt = appendPlanExecutionInstruction(prompt)
+	}
+
+	maxIter := t.spec.MaxIterations
+	if maxIter <= 0 {
+		maxIter = 10
+	}
+
+	// 创建全新的 ChatModelAgent 实例
+	subAgent, err := NewReActAgent(ctx, instanceName, t.spec.Description, prompt, t.chatModel, subTools, maxIter)
+	if err != nil {
+		return fmt.Sprintf("创建 %s 实例失败: %s", t.spec.DisplayName, err.Error()), nil
+	}
+
+	// 包装为 AgentTool 并执行
+	rawAgentTool, ok := adk.NewAgentTool(ctx, subAgent).(tool.InvokableTool)
+	if !ok {
+		return fmt.Sprintf("%s 实例不支持统一执行入口", t.spec.DisplayName), nil
+	}
+	return rawAgentTool.InvokableRun(ctx, arguments, opts...)
+}
+
+// ---------------------------------------------------------------------------
+// AgentTypeName: 从实例名提取类型名
+// ---------------------------------------------------------------------------
+
+// AgentTypeName 从实例名（如 "explorer_agent#1"）提取类型名（如 "explorer_agent"）。
+// 如果不含 "#"，原样返回。
+func AgentTypeName(name string) string {
+	if idx := strings.Index(name, "#"); idx >= 0 {
+		return name[:idx]
+	}
+	return name
+}
+
+// ---------------------------------------------------------------------------
+// 辅助工具包装（审批模式注入、批量执行标记）
+// ---------------------------------------------------------------------------
+
 
 type batchRequiredTool struct {
 	inner tool.InvokableTool
@@ -45,35 +152,6 @@ func (t *batchRequiredTool) InvokableRun(ctx context.Context, args string, opts 
 	return t.inner.InvokableRun(withBatchExecutionRequired(ctx), args, opts...)
 }
 
-func (t *approvalModeTool) Info(ctx context.Context) (*schema.ToolInfo, error) {
-	return t.inner.Info(ctx)
-}
-
-func (t *approvalModeTool) InvokableRun(ctx context.Context, args string, opts ...tool.Option) (string, error) {
-	if t.mode != "" {
-		ctx = WithApprovalMode(ctx, t.mode)
-	}
-	return t.inner.InvokableRun(ctx, args, opts...)
-}
-
-// wrapToolsWithApprovalMode 为非空 mode 的每个工具包装上下文注入器。
-// mode 为空时直接返回原始工具，让请求级别模式不变地流经。
-func wrapToolsWithApprovalMode(tools []tool.BaseTool, mode ApprovalMode) []tool.BaseTool {
-	if mode == "" {
-		return tools
-	}
-	wrapped := make([]tool.BaseTool, len(tools))
-	for i, t := range tools {
-		inv, ok := t.(tool.InvokableTool)
-		if !ok {
-			// 安全回退：无法断言时保留原始工具
-			wrapped[i] = t
-			continue
-		}
-		wrapped[i] = &approvalModeTool{inner: inv, mode: mode}
-	}
-	return wrapped
-}
 
 func wrapToolsWithBatchRequirement(tools []tool.BaseTool) []tool.BaseTool {
 	wrapped := make([]tool.BaseTool, len(tools))
@@ -88,78 +166,44 @@ func wrapToolsWithBatchRequirement(tools []tool.BaseTool) []tool.BaseTool {
 	return wrapped
 }
 
-// SubAgentModes 返回子 Agent 名称到已配置的 ApprovalMode 的映射，
-// 供 SSE 事件向前端报告每个子 Agent 的当前模式。
-func SubAgentModes(subs []SubAgentConfig) map[string]ApprovalMode {
-	modes := make(map[string]ApprovalMode, len(subs))
-	for _, sub := range subs {
-		modes[sub.Name] = sub.ApprovalMode
-	}
-	return modes
-}
+// ---------------------------------------------------------------------------
 
-// NewSupervisorAgent 创建 Supervisor 中心路由 Agent
-// 每个子 Agent 内部运行 ReAct，supervisor 通过 AgentTool 路由
-// extraTools 是 Supervisor 自身允许直接使用的少量工具。
-// NewSupervisorAgent creates the assignment's bounded Supervisor.
-// The three AgentTools are registered as delegation definitions and wrapped by
-// the same ToolExecutor used by every child business tool.
-func NewSupervisorAgent(ctx context.Context, chatModel model.BaseChatModel, executor *ToolExecutor, subs []SubAgentConfig, maxIter int, extraTools ...tool.BaseTool) (*adk.ChatModelAgent, error) {
+// ---------------------------------------------------------------------------
+// NewSupervisorAgent: 创建 Supervisor 中心路由 Agent
+// ---------------------------------------------------------------------------
+
+// NewSupervisorAgent 创建 Supervisor 中心路由 Agent。
+// 每个子 Agent 类型通过 onDemandAgentTool 按需创建实例，支持同一类型并行运行。
+// extraTools 是 Supervisor 自身允许直接使用的工具。
+func NewSupervisorAgent(ctx context.Context, chatModel model.BaseChatModel, executor *ToolExecutor, specs []SubAgentTypeSpec, maxIter int, extraTools ...tool.BaseTool) (*adk.ChatModelAgent, error) {
 	if maxIter <= 0 {
 		maxIter = 10
 	}
 	if executor == nil || executor.registry == nil {
 		return nil, fmt.Errorf("tool executor is required for subagent delegation")
 	}
-	if err := validateSubAgentConfigs(executor, subs, extraTools); err != nil {
+	if err := validateSubAgentTypeSpecs(executor, specs, extraTools); err != nil {
 		return nil, err
 	}
 
-	// 创建子 Agent 并包装为 AgentTool
 	var agentTools []tool.BaseTool
-	for _, sub := range subs {
-		subTools := append([]tool.BaseTool(nil), sub.Tools...)
-		batchTool, batchEnabled, err := newScopedBatchExecuteTool(executor, sub.Tools)
-		if err != nil {
-			return nil, fmt.Errorf("创建子 Agent %s 批量工具失败: %w", sub.Name, err)
-		}
-		if batchEnabled {
-			subTools = append(subTools, batchTool)
-			sub.SystemPrompt = appendBatchExecutionInstruction(sub.SystemPrompt)
-			subTools = wrapToolsWithBatchRequirement(subTools)
-		}
-		if planTool, planEnabled, err := newScopedPlanExecuteTool(executor, sub.Tools); err != nil {
-			return nil, fmt.Errorf("创建子 Agent %s 计划执行工具失败: %w", sub.Name, err)
-		} else if planEnabled {
-			subTools = append(subTools, planTool)
-			sub.SystemPrompt = appendPlanExecutionInstruction(sub.SystemPrompt)
-		}
-		// 在传递给 NewReActAgent 前包装工具以注入每子 Agent 的审批模式
-		subTools = wrapToolsWithApprovalMode(subTools, sub.ApprovalMode)
-		subMaxIter := sub.MaxIterations
-		if subMaxIter <= 0 {
-			subMaxIter = maxIter
-		}
-		subAgent, err := NewReActAgent(ctx, sub.Name, sub.Description, sub.SystemPrompt, chatModel, subTools, subMaxIter)
-		if err != nil {
-			return nil, fmt.Errorf("创建子 Agent %s 失败: %w", sub.Name, err)
-		}
 
-		rawAgentTool, ok := adk.NewAgentTool(ctx, subAgent).(tool.InvokableTool)
-		if !ok {
-			return nil, fmt.Errorf("子 Agent %s 不支持统一执行入口", sub.Name)
+	// 为每个子 Agent 类型创建 onDemandAgentTool 并注册
+	for _, spec := range specs {
+		odTool := newOnDemandAgentTool(&spec, chatModel, executor)
+
+		// 注册为委派工具
+		if err := executor.registry.RegisterWithMeta(odTool, ToolMeta{ReadOnly: true, Delegation: true}); err != nil {
+			return nil, fmt.Errorf("注册子 Agent 类型 %s 失败: %w", spec.Name, err)
 		}
-		if err := executor.registry.RegisterWithMeta(rawAgentTool, ToolMeta{ReadOnly: true, Delegation: true}); err != nil {
-			return nil, fmt.Errorf("注册子 Agent %s 失败: %w", sub.Name, err)
-		}
-		wrapped, ok := executor.Get(sub.Name)
+		wrapped, ok := executor.Get(spec.Name)
 		if !ok {
-			return nil, fmt.Errorf("获取子 Agent %s 执行适配器失败", sub.Name)
+			return nil, fmt.Errorf("获取子 Agent 类型 %s 执行适配器失败", spec.Name)
 		}
 		agentTools = append(agentTools, wrapped)
 	}
 
-	// 追加 Supervisor 直接工具；不向子 Agent 提供递归委派工具。
+	// 追加 Supervisor 直接工具
 	supervisorTools := append([]tool.BaseTool(nil), extraTools...)
 	if batchTool, batchEnabled, err := newScopedBatchExecuteTool(executor, extraTools); err != nil {
 		return nil, fmt.Errorf("创建 Supervisor 批量工具失败: %w", err)
@@ -178,7 +222,7 @@ func NewSupervisorAgent(ctx context.Context, chatModel model.BaseChatModel, exec
 	supervisor, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
 		Name:          "supervisor",
 		Description:   "中心路由器，根据用户问题分派给合适的子 Agent",
-		Instruction:   buildSupervisorPrompt(subs),
+		Instruction:   buildSupervisorPrompt(specs),
 		Model:         chatModel,
 		MaxIterations: maxIter,
 		ToolsConfig: adk.ToolsConfig{
@@ -193,27 +237,27 @@ func NewSupervisorAgent(ctx context.Context, chatModel model.BaseChatModel, exec
 	return supervisor, nil
 }
 
-func validateSubAgentConfigs(executor *ToolExecutor, subs []SubAgentConfig, extraTools []tool.BaseTool) error {
-	if len(subs) == 0 {
-		return fmt.Errorf("supervisor requires at least one subagent")
+func validateSubAgentTypeSpecs(executor *ToolExecutor, specs []SubAgentTypeSpec, extraTools []tool.BaseTool) error {
+	if len(specs) == 0 {
+		return fmt.Errorf("supervisor requires at least one subagent type")
 	}
-	seen := make(map[string]struct{}, len(subs))
-	for _, sub := range subs {
-		if sub.Name == "" || sub.Description == "" {
-			return fmt.Errorf("subagent name and description are required")
+	seen := make(map[string]struct{}, len(specs))
+	for _, spec := range specs {
+		if spec.Name == "" || spec.Description == "" {
+			return fmt.Errorf("subagent type name and description are required")
 		}
-		if _, duplicate := seen[sub.Name]; duplicate {
-			return fmt.Errorf("duplicate subagent name %q", sub.Name)
+		if _, duplicate := seen[spec.Name]; duplicate {
+			return fmt.Errorf("duplicate subagent type name %q", spec.Name)
 		}
-		seen[sub.Name] = struct{}{}
-		if _, exists := executor.registry.Get(sub.Name); exists {
-			return fmt.Errorf("subagent name %q conflicts with a registered tool", sub.Name)
+		seen[spec.Name] = struct{}{}
+		if _, exists := executor.registry.Get(spec.Name); exists {
+			return fmt.Errorf("subagent type name %q conflicts with a registered tool", spec.Name)
 		}
-		if len(sub.Tools) == 0 {
-			return fmt.Errorf("subagent %q must have an explicit tool subset", sub.Name)
+		if len(spec.Tools) == 0 {
+			return fmt.Errorf("subagent type %q must have an explicit tool subset", spec.Name)
 		}
-		if err := validateExecutorTools(executor, sub.Tools); err != nil {
-			return fmt.Errorf("subagent %q tools: %w", sub.Name, err)
+		if err := validateExecutorTools(executor, spec.Tools); err != nil {
+			return fmt.Errorf("subagent type %q tools: %w", spec.Name, err)
 		}
 	}
 	if err := validateExecutorTools(executor, extraTools); err != nil {
@@ -236,37 +280,17 @@ func validateExecutorTools(executor *ToolExecutor, tools []tool.BaseTool) error 
 	return nil
 }
 
-// buildSupervisorPrompt 根据实际注册的子 Agent 动态生成路由策略
-func buildSupervisorPrompt(subs []SubAgentConfig) string {
-	type agentGroup struct {
-		name      string
-		desc      string
-		instances []string
-	}
-	groups := make(map[string]*agentGroup)
-	var order []string
-	for _, sub := range subs {
-		baseName := sub.Name
-		if idx := strings.LastIndex(sub.Name, "_"); idx > 0 {
-			suffix := sub.Name[idx+1:]
-			if _, err := strconv.Atoi(suffix); err == nil {
-				baseName = sub.Name[:idx]
-			}
-		}
-		if _, exists := groups[baseName]; !exists {
-			groups[baseName] = &agentGroup{name: baseName, desc: sub.Description}
-			order = append(order, baseName)
-		}
-		groups[baseName].instances = append(groups[baseName].instances, sub.Name)
-	}
+// ---------------------------------------------------------------------------
+// buildSupervisorPrompt: 根据子 Agent 类型生成 Supervisor 路由策略
+// ---------------------------------------------------------------------------
 
+func buildSupervisorPrompt(specs []SubAgentTypeSpec) string {
 	var list strings.Builder
-	for _, baseName := range order {
-		g := groups[baseName]
-		if len(g.instances) > 1 {
-			fmt.Fprintf(&list, "- %s（×%d 实例，可并行）：%s\n", g.name, len(g.instances), g.desc)
+	for _, spec := range specs {
+		if spec.MaxConcurrent != 1 {
+			fmt.Fprintf(&list, "- %s：%s（可并行调用，每次调用创建独立实例）\n", spec.Name, spec.Description)
 		} else {
-			fmt.Fprintf(&list, "- %s：%s\n", g.name, g.desc)
+			fmt.Fprintf(&list, "- %s：%s\n", spec.Name, spec.Description)
 		}
 	}
 
@@ -276,7 +300,7 @@ func buildSupervisorPrompt(subs []SubAgentConfig) string {
 
 ## 身份与职责
 
-你是 Supervisor（中心路由器），对外是用户唯一的交互入口。你的职责是理解用户意图，选择最合适的方式完成——可以直接调用工具，也可以将任务委托给下面的专业子 Agent。
+你是 Supervisor（中心路由器），对外是用户唯一的交互入口。你的职责是理解用户意图，将任务委托给最合适的专业子 Agent 完成，仅在需要时使用 Supervisor 专属工具。
 
 ## 当前运行环境
 
@@ -288,20 +312,20 @@ func buildSupervisorPrompt(subs []SubAgentConfig) string {
 
 ## 路由策略
 
-1. **简单操作直接执行**：单步只读查询（如读一个文件、查天气、算一个数）直接用工具完成，不要委派给子 Agent
-2. **复杂任务委派子 Agent**：多步骤、需要理解上下文或需要迭代的工作，委派给对应的专业子 Agent
-3. **并行委派**：多个独立子任务可以同时委派给不同子 Agent；同类任务可以委派给同一类型的多个实例（如同时调用 explorer_agent_1 和 explorer_agent_2 探索不同模块）
+1. **始终委派子 Agent**：所有涉及子 Agent 职责范围的操作（读文件、写代码、搜索、计算等）都委派给对应的专业子 Agent，不要直接调用这些工具
+2. **Supervisor 专属操作**：只有不属于任何子 Agent 的操作（如询问用户、管理用户/会话/线程）才由 Supervisor 直接执行
+3. **并行调用**：并行调用同一子 Agent 类型时，多次调用该工具即可——每次调用自动创建独立的执行实例。例如同时调用 explorer_agent 两次，分别传入不同任务，即可并行探索不同模块
 4. **需要补充信息** → 使用 ask_user_question；不要臆测
 5. 子 Agent 内部会自主完成 ReAct 循环，委派深度固定为一
 6. 子 Agent 名称是内部实现细节，不要在回复中告诉用户——直接展示结果即可
 
 ## 并行执行
 
-1. **探索并行**：需要同时了解多个不相关文件或模块时，委派给多个 explorer_agent 实例
-2. **研究并行**：需要同时搜索多个不同主题时，委派给多个 research_agent 实例
-3. **实现+审查并行**：实现完成后，可以委派 reviewer_agent
-4. **多文件实现并行**：修改不相关的文件时，委派给多个 implementation_agent 实例
-5. 同一子 Agent 的多个实例完全独立，可以同时运行
+1. **探索并行**：需要同时了解多个不相关文件或模块时，多次调用 explorer_agent
+2. **研究并行**：需要同时搜索多个不同主题时，多次调用 research_agent
+3. **实现+审查并行**：实现完成后，调用 reviewer_agent
+4. **多文件实现并行**：修改不相关的文件时，多次调用 implementation_agent
+5. 每次调用同一个子 Agent 工具都会创建全新实例，互不干扰
 
 ## 典型工作流
 
@@ -361,6 +385,11 @@ func buildSupervisorPrompt(subs []SubAgentConfig) string {
 5. 用中文回答
 6. 不要在回答中使用 emoji 或装饰符号，保持专业简洁的文本风格`, envInfo, list.String(), desktopPath())
 }
+
+// ---------------------------------------------------------------------------
+// Prompt 增量指令
+// ---------------------------------------------------------------------------
+
 func appendBatchExecutionInstruction(prompt string) string {
 	return prompt + `
 
@@ -384,7 +413,10 @@ func appendPlanExecutionInstruction(prompt string) string {
 5. 如果所有操作之间都没有依赖关系，使用 batch_execute 即可。`
 }
 
-// desktopPath 返回当前用户的桌面路径
+// ---------------------------------------------------------------------------
+// 环境信息
+// ---------------------------------------------------------------------------
+
 func desktopPath() string {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -393,32 +425,26 @@ func desktopPath() string {
 	return filepath.Join(home, "Desktop")
 }
 
-// buildEnvironmentContext 收集当前运行环境的关键信息
 func buildEnvironmentContext() string {
 	var b strings.Builder
 
-	// 操作系统
 	b.WriteString(fmt.Sprintf("- 操作系统: %s/%s\n", runtime.GOOS, runtime.GOARCH))
 
-	// 用户主目录和桌面
 	if home, err := os.UserHomeDir(); err == nil {
 		b.WriteString(fmt.Sprintf("- 用户主目录: %s\n", home))
 		b.WriteString(fmt.Sprintf("- 桌面路径: %s\n", filepath.Join(home, "Desktop")))
 	}
 
-	// 工作目录
 	if wd, err := os.Getwd(); err == nil {
 		b.WriteString(fmt.Sprintf("- 当前工作目录: %s\n", wd))
 	}
 
-	// shell 类型
 	if runtime.GOOS == "windows" {
 		b.WriteString("- Shell: cmd.exe (通过 cmd.exe /c 执行命令)\n")
 	} else {
 		b.WriteString("- Shell: bash (通过 bash -c 执行命令)\n")
 	}
 
-	// Go 是否可用
 	if goPath, err := exec.LookPath("go"); err == nil {
 		b.WriteString(fmt.Sprintf("- Go: %s\n", goPath))
 	}

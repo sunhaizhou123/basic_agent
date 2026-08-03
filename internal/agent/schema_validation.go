@@ -148,6 +148,29 @@ func validateJSONSchemaValue(value, schemaValue, root any, path string) error {
 		return fmt.Errorf("%s does not equal the required constant", path)
 	}
 
+	// Handle the "not" keyword: value must NOT match the sub-schema.
+	if notSchema, ok := definition["not"].(map[string]any); ok {
+		if err := validateJSONSchemaValue(value, notSchema, root, path); err == nil {
+			return fmt.Errorf("%s must not match the \"not\" sub-schema", path)
+		}
+	}
+
+	// Handle the "format" keyword with basic validation for common formats.
+	if format, ok := definition["format"].(string); ok {
+		if str, isStr := value.(string); isStr {
+			switch format {
+			case "email":
+				if !strings.Contains(str, "@") || !strings.Contains(str, ".") {
+					return fmt.Errorf("%s is not a valid email", path)
+				}
+			case "uri", "url":
+				if !strings.HasPrefix(str, "http://") && !strings.HasPrefix(str, "https://") {
+					return fmt.Errorf("%s is not a valid URI", path)
+				}
+			}
+		}
+	}
+
 	if expected, exists := definition["type"]; exists && !matchesJSONType(value, expected) {
 		return fmt.Errorf("%s has type %s, expected %v", path, jsonTypeName(value), expected)
 	}

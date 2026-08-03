@@ -5,17 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
-
-	"basic_agent/internal/memory"
 )
-
-// checkpointStore 全局检查点存储（由 main.go 通过 SetCheckpointStore 注入）
-var checkpointStore memory.CheckpointStore
-
-// SetCheckpointStore 设置检查点存储（由 main.go 初始化时调用）
-func SetCheckpointStore(store memory.CheckpointStore) {
-	checkpointStore = store
-}
 
 // ListThreadsParams 列出对话线程参数
 type ListThreadsParams struct {
@@ -24,8 +14,8 @@ type ListThreadsParams struct {
 
 // ListThreadsTool 列出对话线程
 // admin 可通过 target_user_id 查看其他用户的线程，visitor 只能看自己的
-func ListThreadsTool(ctx context.Context, p ListThreadsParams) (string, error) {
-	if toolsDB == nil {
+func (d *ToolDeps) ListThreadsTool(ctx context.Context, p ListThreadsParams) (string, error) {
+	if d.DB == nil {
 		return "", fmt.Errorf("数据库未初始化")
 	}
 	userID := getUserIDFromCtx(ctx)
@@ -42,7 +32,7 @@ func ListThreadsTool(ctx context.Context, p ListThreadsParams) (string, error) {
 		targetUserID = p.TargetUserID
 	}
 
-	rows, err := toolsDB.QueryContext(ctx,
+	rows, err := d.DB.QueryContext(ctx,
 		"SELECT id, title, pinned, created_at, updated_at FROM threads WHERE user_id = ? ORDER BY pinned DESC, updated_at DESC",
 		targetUserID,
 	)
@@ -90,8 +80,8 @@ type GetThreadHistoryParams struct {
 
 // GetThreadHistoryTool 查看对话消息记录
 // admin 可通过 target_user_id 查看其他用户的对话，visitor 只能看自己的
-func GetThreadHistoryTool(ctx context.Context, p GetThreadHistoryParams) (string, error) {
-	if checkpointStore == nil {
+func (d *ToolDeps) GetThreadHistoryTool(ctx context.Context, p GetThreadHistoryParams) (string, error) {
+	if d.CheckpointStore == nil {
 		return "", fmt.Errorf("检查点存储未初始化")
 	}
 	if p.ThreadID == "" {
@@ -110,7 +100,7 @@ func GetThreadHistoryTool(ctx context.Context, p GetThreadHistoryParams) (string
 		targetUserID = p.TargetUserID
 	}
 
-	cp, err := checkpointStore.Load(ctx, targetUserID, p.ThreadID)
+	cp, err := d.CheckpointStore.Load(ctx, targetUserID, p.ThreadID)
 	if err != nil {
 		return "", fmt.Errorf("加载对话失败: %w", err)
 	}
@@ -137,8 +127,8 @@ type DeleteThreadParams struct {
 // 支持两种模式：
 // 1. 指定 thread_id：删除单个线程（校验归属）
 // 2. admin 指定 target_user_id 但不指定 thread_id：删除该用户全部线程
-func DeleteThreadTool(ctx context.Context, p DeleteThreadParams) (string, error) {
-	if toolsDB == nil {
+func (d *ToolDeps) DeleteThreadTool(ctx context.Context, p DeleteThreadParams) (string, error) {
+	if d.DB == nil {
 		return "", fmt.Errorf("数据库未初始化")
 	}
 	userID := getUserIDFromCtx(ctx)
@@ -152,8 +142,8 @@ func DeleteThreadTool(ctx context.Context, p DeleteThreadParams) (string, error)
 			return "", fmt.Errorf("只有管理员可以删除其他用户的线程")
 		}
 
-		// 先查出所有线程 ID，逐个调用 checkpointStore.Delete 确保一致性
-		rows, err := toolsDB.QueryContext(ctx,
+		// 先查出所有线程 ID，逐个调用 d.CheckpointStore.Delete 确保一致性
+		rows, err := d.DB.QueryContext(ctx,
 			"SELECT id FROM threads WHERE user_id = ?", p.TargetUserID,
 		)
 		if err != nil {
@@ -171,14 +161,14 @@ func DeleteThreadTool(ctx context.Context, p DeleteThreadParams) (string, error)
 		rows.Close()
 
 		// 逐个删除 checkpoint（best-effort，确保内存中无孤儿数据）
-		if checkpointStore != nil {
+		if d.CheckpointStore != nil {
 			for _, tid := range threadIDs {
-				_ = checkpointStore.Delete(ctx, p.TargetUserID, tid)
+				_ = d.CheckpointStore.Delete(ctx, p.TargetUserID, tid)
 			}
 		}
 
 		// 批量删除线程行
-		result, err := toolsDB.ExecContext(ctx,
+		result, err := d.DB.ExecContext(ctx,
 			"DELETE FROM threads WHERE user_id = ?", p.TargetUserID,
 		)
 		if err != nil {
@@ -205,7 +195,7 @@ func DeleteThreadTool(ctx context.Context, p DeleteThreadParams) (string, error)
 
 	// 校验线程归属
 	var ownerCheck string
-	err := toolsDB.QueryRowContext(ctx,
+	err := d.DB.QueryRowContext(ctx,
 		"SELECT user_id FROM threads WHERE id = ?", p.ThreadID,
 	).Scan(&ownerCheck)
 	if err != nil {
@@ -217,12 +207,12 @@ func DeleteThreadTool(ctx context.Context, p DeleteThreadParams) (string, error)
 	}
 
 	// 删除 checkpoint（先删内存中副本）
-	if checkpointStore != nil {
-		_ = checkpointStore.Delete(ctx, targetUserID, p.ThreadID)
+	if d.CheckpointStore != nil {
+		_ = d.CheckpointStore.Delete(ctx, targetUserID, p.ThreadID)
 	}
 
 	// 删除线程行（含 checkpoint_json）
-	result, err := toolsDB.ExecContext(ctx,
+	result, err := d.DB.ExecContext(ctx,
 		"DELETE FROM threads WHERE id = ? AND user_id = ?",
 		p.ThreadID, targetUserID,
 	)

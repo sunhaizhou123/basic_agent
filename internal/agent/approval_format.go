@@ -16,13 +16,9 @@ var toolNameCN = map[string]string{
 	"edit":               "编辑文件",
 	"notebook_edit":      "编辑 Notebook",
 	"bash":               "执行系统命令",
-	"task_create":        "创建任务",
-	"task_update":        "更新任务",
 	"task_stop":          "停止后台任务",
 	"cron_create":        "创建定时任务",
 	"cron_delete":        "删除定时任务",
-	"enter_worktree":     "进入 Worktree",
-	"exit_worktree":      "退出 Worktree",
 	"save_preference":    "保存偏好",
 	"save_memory":        "保存长期记忆",
 	"admin_save_memory":  "修改用户记忆",
@@ -39,7 +35,6 @@ var approvalFieldLabels = map[string]string{
 	"work_dir":        "工作目录",
 	"command":         "命令",
 	"timeout":         "超时",
-	"task_id":         "任务",
 	"subject":         "标题",
 	"description":     "说明",
 	"status":          "状态",
@@ -149,18 +144,6 @@ func formatApprovalPresentation(toolName, argumentsJSON string) hitl.ApprovalPre
 			Detail: shortText(stringArg(args, "command"), 240),
 			Diff:   contentToDiffLines(stringArg(args, "command"), hitl.DiffLineContext),
 		}}
-	case "task_create":
-		presentation.Items = []hitl.ApprovalItem{{
-			Action: label,
-			Target: stringArg(args, "subject"),
-			Detail: shortText(stringArg(args, "description"), 160),
-		}}
-	case "task_update":
-		presentation.Items = []hitl.ApprovalItem{{
-			Action: label,
-			Target: stringArg(args, "task_id"),
-			Detail: joinReadableFields(args, "status", "subject", "owner", "add_blocked_by", "add_blocks"),
-		}}
 	case "task_stop":
 		presentation.Items = []hitl.ApprovalItem{{Action: label, Target: stringArg(args, "task_id")}}
 	case "cron_create":
@@ -214,17 +197,21 @@ func formatApprovalPresentation(toolName, argumentsJSON string) hitl.ApprovalPre
 			Target: target,
 			Detail: shortText(stringArg(args, "value"), 160),
 		}}
-	case "enter_worktree":
-		presentation.Items = []hitl.ApprovalItem{{
-			Action: label,
-			Target: fallback(stringArg(args, "path"), stringArg(args, "name")),
-		}}
-	case "exit_worktree":
-		presentation.Items = []hitl.ApprovalItem{{
-			Action: label,
-			Target: stringArg(args, "action"),
-			Detail: joinReadableFields(args, "discard_changes"),
-		}}
+	case "ask_user_question":
+		question := stringArg(args, "question")
+		presentation.Title = "请回答问题"
+		presentation.Summary = question
+		presentation.Risk = "Agent 正在等待您的回复才能继续。"
+		if raw, ok := args["options"].([]any); ok && len(raw) > 0 {
+			var optParts []string
+			for _, v := range raw {
+				optParts = append(optParts, fmt.Sprint(v))
+			}
+			presentation.Items = []hitl.ApprovalItem{{
+				Action: "回复",
+				Detail: "选项：" + strings.Join(optParts, "、"),
+			}}
+		}
 	default:
 		presentation.Items = []hitl.ApprovalItem{{
 			Action: label,

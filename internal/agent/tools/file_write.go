@@ -43,8 +43,16 @@ func WriteTool(ctx context.Context, p WriteParams) (string, error) {
 		return fmt.Sprintf("创建目录失败: %s", err.Error()), nil
 	}
 
-	if err := os.WriteFile(fp, []byte(p.Content), 0o644); err != nil {
+	// Write to temp file first, then rename for atomic replacement to avoid
+	// corruption on crash.
+	tmp := fp + ".tmp"
+	if err := os.WriteFile(tmp, []byte(p.Content), 0o644); err != nil {
+		_ = os.Remove(tmp)
 		return fmt.Sprintf("写入文件失败: %s（提示：当前系统为 Windows，请使用绝对路径如 C:\\Users\\... 的格式）", err.Error()), nil
+	}
+	if err := os.Rename(tmp, fp); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Sprintf("重命名临时文件失败: %s", err.Error()), nil
 	}
 	return fmt.Sprintf("文件 %s 写入成功（%d 字节）", fp, len(p.Content)), nil
 }
@@ -87,8 +95,13 @@ func BatchWriteTool(ctx context.Context, p BatchWriteParams) (string, error) {
 		if err := os.MkdirAll(filepath.Dir(file.path), 0o755); err != nil {
 			return fmt.Sprintf("批量写入创建目录失败: %s: %s", filepath.Dir(file.path), err.Error()), nil
 		}
-		if err := os.WriteFile(file.path, []byte(file.content), 0o644); err != nil {
+		if err := os.WriteFile(file.path+".tmp", []byte(file.content), 0o644); err != nil {
+			_ = os.Remove(file.path + ".tmp")
 			return fmt.Sprintf("批量写入文件失败: %s: %s", file.path, err.Error()), nil
+		}
+		if err := os.Rename(file.path+".tmp", file.path); err != nil {
+			_ = os.Remove(file.path + ".tmp")
+			return fmt.Sprintf("批量写入重命名临时文件失败: %s: %s", file.path, err.Error()), nil
 		}
 	}
 

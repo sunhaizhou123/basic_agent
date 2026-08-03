@@ -8,22 +8,14 @@ import (
 	"basic_agent/internal/auth"
 )
 
-// sessionStore 全局会话存储（由 main.go 通过 SetSessionStore 注入）
-var sessionStore auth.SessionStore
-
-// SetSessionStore 设置会话存储（由 main.go 初始化时调用）
-func SetSessionStore(store auth.SessionStore) {
-	sessionStore = store
-}
-
 // ListSessionsParams 列出会话参数（仅管理员可用）
 type ListSessionsParams struct {
 	TargetUserID string `json:"target_user_id,omitempty" jsonschema:"description=按用户 ID 过滤会话，留空返回全部"`
 }
 
-// ListSessionsTool 列出活跃会话（仅管理员，通过 toolsDB 直接查询）
-func ListSessionsTool(ctx context.Context, p ListSessionsParams) (string, error) {
-	if toolsDB == nil {
+// ListSessionsTool 列出活跃会话（仅管理员，通过 d.DB 直接查询）
+func (d *ToolDeps) ListSessionsTool(ctx context.Context, p ListSessionsParams) (string, error) {
+	if d.DB == nil {
 		return "", fmt.Errorf("数据库未初始化")
 	}
 
@@ -36,7 +28,7 @@ func ListSessionsTool(ctx context.Context, p ListSessionsParams) (string, error)
 		query = "SELECT id, user_id, created_at, expires_at FROM sessions ORDER BY created_at DESC"
 	}
 
-	rows, err := toolsDB.QueryContext(ctx, query, args...)
+	rows, err := d.DB.QueryContext(ctx, query, args...)
 	if err != nil {
 		return "", fmt.Errorf("查询会话失败: %w", err)
 	}
@@ -57,6 +49,7 @@ func ListSessionsTool(ctx context.Context, p ListSessionsParams) (string, error)
 		}
 		s.CreatedAt = formatTime(createdAt)
 		s.ExpiresAt = formatTime(expiresAt)
+		s.ID = maskIdentifier(s.ID)
 		sessions = append(sessions, s)
 	}
 	if len(sessions) == 0 {
@@ -77,8 +70,8 @@ type DeleteSessionParams struct {
 
 // DeleteSessionTool 终止指定会话/强制登出（仅管理员）
 // 防止管理员终止自己的当前会话
-func DeleteSessionTool(ctx context.Context, p DeleteSessionParams) (string, error) {
-	if sessionStore == nil {
+func (d *ToolDeps) DeleteSessionTool(ctx context.Context, p DeleteSessionParams) (string, error) {
+	if d.SessionStore == nil {
 		return "", fmt.Errorf("会话存储未初始化")
 	}
 	if p.SessionID == "" {
@@ -91,8 +84,8 @@ func DeleteSessionTool(ctx context.Context, p DeleteSessionParams) (string, erro
 		return "", fmt.Errorf("不能终止自己的当前会话")
 	}
 
-	if err := sessionStore.Delete(ctx, p.SessionID); err != nil {
+	if err := d.SessionStore.Delete(ctx, p.SessionID); err != nil {
 		return "", fmt.Errorf("终止会话失败: %w", err)
 	}
-	return fmt.Sprintf("会话 %s 已终止（用户已被强制登出）", p.SessionID), nil
+	return fmt.Sprintf("会话已终止（用户已被强制登出）"), nil
 }

@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync"
 
+	"basic_agent/internal/auth"
+
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/components/tool/utils"
 	"github.com/cloudwego/eino/compose"
@@ -153,6 +155,26 @@ func (r *ToolRegistry) ListTools() []*schema.ToolInfo {
 	return infos
 }
 
+// GetToolMetaBrief returns a auth.ToolMetaBrief for the given tool name.
+// This implements auth.ToolMetaProvider, allowing ACLInterceptor to derive
+// role access from ToolMeta flags instead of the static rolePermissions map.
+func (r *ToolRegistry) GetToolMetaBrief(toolName string) (auth.ToolMetaBrief, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	m, ok := r.metas[toolName]
+	if !ok {
+		return auth.ToolMetaBrief{}, false
+	}
+	return auth.ToolMetaBrief{
+		ReadOnly:      m.ReadOnly,
+		SafeWrite:     m.SafeWrite,
+		Destructive:   m.Destructive,
+		HITLRequired:  m.HITLRequired,
+		HITLAdminSkip: m.HITLAdminSkip,
+		Delegation:    m.Delegation,
+	}, true
+}
+
 // ListToolsWithMeta 返回所有工具信息及元信息
 func (r *ToolRegistry) ListToolsWithMeta() []ToolMeta {
 	r.mu.RLock()
@@ -171,7 +193,7 @@ func (r *ToolRegistry) ListToolsWithMeta() []ToolMeta {
 }
 
 // RegisterAllTools 注册所有内置工具
-func (r *ToolRegistry) RegisterAllTools() error {
+func (r *ToolRegistry) RegisterAllTools(deps *builtintools.ToolDeps) error {
 	// --- 业务工具 ---
 	// ReadOnly 工具：只读，永远不需要 HITL
 	weatherTool, err := utils.InferTool[builtintools.WeatherParams, string](
@@ -199,7 +221,7 @@ func (r *ToolRegistry) RegisterAllTools() error {
 	// Destructive + HITLRequired：仅 admin 可用（RBAC 拦截 visitor），admin 跳过 HITL
 	deleteTool, err := utils.InferTool[builtintools.DeleteUserParams, string](
 		"delete_user", "删除用户（危险操作，需要审批）",
-		builtintools.DeleteUserTool,
+		deps.DeleteUserTool,
 	)
 	if err != nil {
 		return fmt.Errorf("注册删除用户工具失败: %w", err)
@@ -305,7 +327,7 @@ func (r *ToolRegistry) RegisterAllTools() error {
 
 	taskOutputTool, err := utils.InferTool[builtintools.TaskOutputParams, string](
 		"task_output", "获取后台任务的输出",
-		builtintools.TaskOutputTool,
+		deps.TaskOutputTool,
 	)
 	if err != nil {
 		return fmt.Errorf("注册 task_output 工具失败: %w", err)
@@ -316,7 +338,7 @@ func (r *ToolRegistry) RegisterAllTools() error {
 
 	taskStopTool, err := utils.InferTool[builtintools.TaskStopParams, string](
 		"task_stop", "停止后台任务",
-		builtintools.TaskStopTool,
+		deps.TaskStopTool,
 	)
 	if err != nil {
 		return fmt.Errorf("注册 task_stop 工具失败: %w", err)
@@ -348,55 +370,10 @@ func (r *ToolRegistry) RegisterAllTools() error {
 		return err
 	}
 
-	// --- 任务追踪工具 ---
-	taskCreateTool, err := utils.InferTool[builtintools.TaskCreateParams, string](
-		"task_create", "创建追踪任务",
-		builtintools.TaskCreateTool,
-	)
-	if err != nil {
-		return fmt.Errorf("注册 task_create 工具失败: %w", err)
-	}
-	if err := r.RegisterWithMeta(taskCreateTool, ToolMeta{SafeWrite: true}); err != nil {
-		return err
-	}
-
-	taskGetTool, err := utils.InferTool[builtintools.TaskGetParams, string](
-		"task_get", "获取任务详情",
-		builtintools.TaskGetTool,
-	)
-	if err != nil {
-		return fmt.Errorf("注册 task_get 工具失败: %w", err)
-	}
-	if err := r.RegisterWithMeta(taskGetTool, ToolMeta{ReadOnly: true}); err != nil {
-		return err
-	}
-
-	taskListTool, err := utils.InferTool[builtintools.TaskListParams, string](
-		"task_list", "列出所有任务",
-		builtintools.TaskListTool,
-	)
-	if err != nil {
-		return fmt.Errorf("注册 task_list 工具失败: %w", err)
-	}
-	if err := r.RegisterWithMeta(taskListTool, ToolMeta{ReadOnly: true}); err != nil {
-		return err
-	}
-
-	taskUpdateTool, err := utils.InferTool[builtintools.TaskUpdateParams, string](
-		"task_update", "更新任务状态",
-		builtintools.TaskUpdateTool,
-	)
-	if err != nil {
-		return fmt.Errorf("注册 task_update 工具失败: %w", err)
-	}
-	if err := r.RegisterWithMeta(taskUpdateTool, ToolMeta{SafeWrite: true}); err != nil {
-		return err
-	}
-
 	// --- Cron 工具 ---
 	cronCreateTool, err := utils.InferTool[builtintools.CronCreateParams, string](
 		"cron_create", "创建定时任务",
-		builtintools.CronCreateTool,
+		deps.CronCreateTool,
 	)
 	if err != nil {
 		return fmt.Errorf("注册 cron_create 工具失败: %w", err)
@@ -407,7 +384,7 @@ func (r *ToolRegistry) RegisterAllTools() error {
 
 	cronDeleteTool, err := utils.InferTool[builtintools.CronDeleteParams, string](
 		"cron_delete", "删除定时任务",
-		builtintools.CronDeleteTool,
+		deps.CronDeleteTool,
 	)
 	if err != nil {
 		return fmt.Errorf("注册 cron_delete 工具失败: %w", err)
@@ -418,7 +395,7 @@ func (r *ToolRegistry) RegisterAllTools() error {
 
 	cronListTool, err := utils.InferTool[builtintools.CronListParams, string](
 		"cron_list", "列出所有定时任务",
-		builtintools.CronListTool,
+		deps.CronListTool,
 	)
 	if err != nil {
 		return fmt.Errorf("注册 cron_list 工具失败: %w", err)
@@ -439,54 +416,10 @@ func (r *ToolRegistry) RegisterAllTools() error {
 		return err
 	}
 
-	enterPlanTool, err := utils.InferTool[builtintools.EnterPlanModeParams, string](
-		"enter_plan_mode", "进入规划模式",
-		builtintools.EnterPlanModeTool,
-	)
-	if err != nil {
-		return fmt.Errorf("注册 enter_plan_mode 工具失败: %w", err)
-	}
-	if err := r.RegisterWithMeta(enterPlanTool, ToolMeta{ReadOnly: true}); err != nil {
-		return err
-	}
-
-	exitPlanTool, err := utils.InferTool[builtintools.ExitPlanModeParams, string](
-		"exit_plan_mode", "退出规划模式",
-		builtintools.ExitPlanModeTool,
-	)
-	if err != nil {
-		return fmt.Errorf("注册 exit_plan_mode 工具失败: %w", err)
-	}
-	if err := r.RegisterWithMeta(exitPlanTool, ToolMeta{ReadOnly: true}); err != nil {
-		return err
-	}
-
-	enterWTTool, err := utils.InferTool[builtintools.EnterWorktreeParams, string](
-		"enter_worktree", "创建或切换 git worktree",
-		builtintools.EnterWorktreeTool,
-	)
-	if err != nil {
-		return fmt.Errorf("注册 enter_worktree 工具失败: %w", err)
-	}
-	if err := r.RegisterWithMeta(enterWTTool, ToolMeta{HITLAdminSkip: true}); err != nil {
-		return err
-	}
-
-	exitWTTool, err := utils.InferTool[builtintools.ExitWorktreeParams, string](
-		"exit_worktree", "退出 git worktree",
-		builtintools.ExitWorktreeTool,
-	)
-	if err != nil {
-		return fmt.Errorf("注册 exit_worktree 工具失败: %w", err)
-	}
-	if err := r.RegisterWithMeta(exitWTTool, ToolMeta{HITLAdminSkip: true}); err != nil {
-		return err
-	}
-
 	// --- 偏好记录工具 ---
 	savePrefTool, err := utils.InferTool[builtintools.SavePreferenceParams, string](
 		"save_preference", "记录或更新用户偏好（如编程语言、回答风格、饮食偏好等）",
-		builtintools.SavePreferenceTool,
+		deps.SavePreferenceTool,
 	)
 	if err != nil {
 		return fmt.Errorf("注册 save_preference 工具失败: %w", err)
@@ -497,7 +430,7 @@ func (r *ToolRegistry) RegisterAllTools() error {
 
 	listPrefTool, err := utils.InferTool[builtintools.ListPreferenceParams, string](
 		"list_preference", "查看当前用户的已记录偏好",
-		builtintools.ListPreferenceTool,
+		deps.ListPreferenceTool,
 	)
 	if err != nil {
 		return fmt.Errorf("注册 list_preference 工具失败: %w", err)
@@ -509,7 +442,7 @@ func (r *ToolRegistry) RegisterAllTools() error {
 	// --- 通用记忆工具 ---
 	saveMemTool, err := utils.InferTool[builtintools.SaveMemoryParams, string](
 		"save_memory", "保存用户的事实、习惯或历史信息到长期记忆",
-		builtintools.SaveMemoryTool,
+		deps.SaveMemoryTool,
 	)
 	if err != nil {
 		return fmt.Errorf("注册 save_memory 工具失败: %w", err)
@@ -520,7 +453,7 @@ func (r *ToolRegistry) RegisterAllTools() error {
 
 	recallMemTool, err := utils.InferTool[builtintools.RecallMemoryParams, string](
 		"recall_memory", "搜索和查看用户的长期记忆（偏好、事实、习惯、历史）",
-		builtintools.RecallMemoryTool,
+		deps.RecallMemoryTool,
 	)
 	if err != nil {
 		return fmt.Errorf("注册 recall_memory 工具失败: %w", err)
@@ -529,33 +462,10 @@ func (r *ToolRegistry) RegisterAllTools() error {
 		return err
 	}
 
-	// --- MCP 工具 ---
-	dingtalkTool, err := utils.InferTool[builtintools.DingtalkContentParams, string](
-		"mcp_dingtalk", "获取钉钉文档内容",
-		builtintools.DingtalkContentTool,
-	)
-	if err != nil {
-		return fmt.Errorf("注册 mcp_dingtalk 工具失败: %w", err)
-	}
-	if err := r.RegisterWithMeta(dingtalkTool, ToolMeta{ReadOnly: true}); err != nil {
-		return err
-	}
-
-	wpsTool, err := utils.InferTool[builtintools.WPSContentParams, string](
-		"mcp_wps", "获取 WPS 文档内容",
-		builtintools.WPSContentTool,
-	)
-	if err != nil {
-		return fmt.Errorf("注册 mcp_wps 工具失败: %w", err)
-	}
-	if err := r.RegisterWithMeta(wpsTool, ToolMeta{ReadOnly: true}); err != nil {
-		return err
-	}
-
 	// --- 数据管理工具 ---
 	listUsersTool, err := utils.InferTool[builtintools.ListUsersParams, string](
 		"list_users", "查看所有用户列表（仅管理员，不含密码）",
-		builtintools.ListUsersTool,
+		deps.ListUsersTool,
 	)
 	if err != nil {
 		return fmt.Errorf("注册 list_users 工具失败: %w", err)
@@ -566,7 +476,7 @@ func (r *ToolRegistry) RegisterAllTools() error {
 
 	listThreadsTool, err := utils.InferTool[builtintools.ListThreadsParams, string](
 		"list_threads", "列出对话线程（管理员可查看其他用户的）",
-		builtintools.ListThreadsTool,
+		deps.ListThreadsTool,
 	)
 	if err != nil {
 		return fmt.Errorf("注册 list_threads 工具失败: %w", err)
@@ -577,7 +487,7 @@ func (r *ToolRegistry) RegisterAllTools() error {
 
 	getThreadHistoryTool, err := utils.InferTool[builtintools.GetThreadHistoryParams, string](
 		"get_thread_history", "查看对话消息记录（管理员可查看其他用户的）",
-		builtintools.GetThreadHistoryTool,
+		deps.GetThreadHistoryTool,
 	)
 	if err != nil {
 		return fmt.Errorf("注册 get_thread_history 工具失败: %w", err)
@@ -588,7 +498,7 @@ func (r *ToolRegistry) RegisterAllTools() error {
 
 	deleteThreadTool, err := utils.InferTool[builtintools.DeleteThreadParams, string](
 		"delete_thread", "删除对话线程（管理员可删除其他用户的；提供 target_user_id 不提供 thread_id 则删除该用户全部线程）",
-		builtintools.DeleteThreadTool,
+		deps.DeleteThreadTool,
 	)
 	if err != nil {
 		return fmt.Errorf("注册 delete_thread 工具失败: %w", err)
@@ -599,7 +509,7 @@ func (r *ToolRegistry) RegisterAllTools() error {
 
 	adminRecallMemTool, err := utils.InferTool[builtintools.AdminRecallMemoryParams, string](
 		"admin_recall_memory", "查看任意用户的长期记忆（仅管理员）",
-		builtintools.AdminRecallMemoryTool,
+		deps.AdminRecallMemoryTool,
 	)
 	if err != nil {
 		return fmt.Errorf("注册 admin_recall_memory 工具失败: %w", err)
@@ -610,7 +520,7 @@ func (r *ToolRegistry) RegisterAllTools() error {
 
 	adminSaveMemTool, err := utils.InferTool[builtintools.AdminSaveMemoryParams, string](
 		"admin_save_memory", "写入或修改任意用户的长期记忆（仅管理员）",
-		builtintools.AdminSaveMemoryTool,
+		deps.AdminSaveMemoryTool,
 	)
 	if err != nil {
 		return fmt.Errorf("注册 admin_save_memory 工具失败: %w", err)
@@ -621,7 +531,7 @@ func (r *ToolRegistry) RegisterAllTools() error {
 
 	deleteMemoryTool, err := utils.InferTool[builtintools.DeleteMemoryParams, string](
 		"delete_memory", "删除记忆键（管理员可删除其他用户的记忆）",
-		builtintools.DeleteMemoryTool,
+		deps.DeleteMemoryTool,
 	)
 	if err != nil {
 		return fmt.Errorf("注册 delete_memory 工具失败: %w", err)
@@ -632,7 +542,7 @@ func (r *ToolRegistry) RegisterAllTools() error {
 
 	listSessionsTool, err := utils.InferTool[builtintools.ListSessionsParams, string](
 		"list_sessions", "列出活跃会话（仅管理员，可按用户过滤）",
-		builtintools.ListSessionsTool,
+		deps.ListSessionsTool,
 	)
 	if err != nil {
 		return fmt.Errorf("注册 list_sessions 工具失败: %w", err)
@@ -643,7 +553,7 @@ func (r *ToolRegistry) RegisterAllTools() error {
 
 	deleteSessionTool, err := utils.InferTool[builtintools.DeleteSessionParams, string](
 		"delete_session", "终止会话/强制登出（仅管理员）",
-		builtintools.DeleteSessionTool,
+		deps.DeleteSessionTool,
 	)
 	if err != nil {
 		return fmt.Errorf("注册 delete_session 工具失败: %w", err)
@@ -667,7 +577,7 @@ func (r *ToolRegistry) RegisterAllTools() error {
 	// --- 记忆搜索工具 ---
 	memorySearchTool, err := utils.InferTool[builtintools.MemorySearchParams, string](
 		"memory_search", "按关键词搜索长期记忆并按相关性排序",
-		builtintools.MemorySearchTool,
+		deps.MemorySearchTool,
 	)
 	if err != nil {
 		return fmt.Errorf("注册记忆搜索工具失败: %w", err)
@@ -678,10 +588,6 @@ func (r *ToolRegistry) RegisterAllTools() error {
 
 	return nil
 }
-// 已废弃，请使用 RegisterAllTools
-func (r *ToolRegistry) RegisterBuiltinTools() error {
-	return r.RegisterAllTools()
-}
 
 // composeToolsNodeConfig 构建 ToolsNodeConfig
 func composeToolsNodeConfig(tools []tool.BaseTool) compose.ToolsNodeConfig {
@@ -689,4 +595,23 @@ func composeToolsNodeConfig(tools []tool.BaseTool) compose.ToolsNodeConfig {
 		Tools:               tools,
 		ExecuteSequentially: false,
 	}
+}
+
+// FilterToolsByName 按工具名称过滤
+func FilterToolsByName(tools []tool.BaseTool, names ...string) []tool.BaseTool {
+	nameSet := make(map[string]bool, len(names))
+	for _, n := range names {
+		nameSet[n] = true
+	}
+	var result []tool.BaseTool
+	for _, t := range tools {
+		info, err := t.Info(context.Background())
+		if err != nil {
+			continue
+		}
+		if nameSet[info.Name] {
+			result = append(result, t)
+		}
+	}
+	return result
 }

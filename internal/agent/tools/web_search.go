@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math/rand"
 	"net/http"
 	"net/url"
 	"strings"
@@ -17,39 +18,72 @@ type WebSearchParams struct {
 	BlockedDomains []string `json:"blocked_domains,omitempty" jsonschema:"description=排除搜索域名"`
 }
 
-// WebSearchTool 执行网页搜索（使用百度）
-func WebSearchTool(_ context.Context, p WebSearchParams) (string, error) {
+// WebSearchTool 执行网页搜索（使用百度），带重试和降级处理
+func WebSearchTool(ctx context.Context, p WebSearchParams) (string, error) {
+	const maxRetries = 2
 	client := &http.Client{Timeout: 15 * time.Second}
 
 	searchURL := fmt.Sprintf("https://www.baidu.com/s?wd=%s&rn=10", url.QueryEscape(p.Query))
 
-	req, err := http.NewRequest("GET", searchURL, nil)
-	if err != nil {
-		return fmt.Sprintf("创建请求失败: %s", err.Error()), nil
+	var results []searchResult
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		// Check for context cancellation before each attempt
+		select {
+		case <-ctx.Done():
+			return fmt.Sprintf("搜索已取消: %s", ctx.Err().Error()), nil
+		default:
+		}
+
+		req, err := http.NewRequestWithContext(ctx, "GET", searchURL, nil)
+		if err != nil {
+			return fmt.Sprintf("创建请求失败: %s", err.Error()), nil
+		}
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+		req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+		req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+
+		resp, err := client.Do(req)
+		if err != nil {
+			if attempt < maxRetries {
+				time.Sleep(time.Duration(attempt+1)*time.Second + time.Duration(rand.Intn(500))*time.Millisecond)
+				continue
+			}
+			return fmt.Sprintf("搜索请求失败: %s", err.Error()), nil
+		}
+
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
+		resp.Body.Close()
+		if err != nil {
+			if attempt < maxRetries {
+				time.Sleep(time.Duration(attempt+1)*time.Second + time.Duration(rand.Intn(500))*time.Millisecond)
+				continue
+			}
+			return fmt.Sprintf("读取搜索结果失败: %s", err.Error()), nil
+		}
+
+		htmlStr := string(body)
+
+		// 检测百度安全验证/验证码页面
+		if strings.Contains(htmlStr, "安全验证") || strings.Contains(htmlStr, "验证码") {
+			if attempt < maxRetries {
+				time.Sleep(time.Duration(attempt+1)*time.Second + time.Duration(rand.Intn(500))*time.Millisecond)
+				continue
+			}
+			return "百度搜索触发安全验证，请稍后再试或减少搜索频率", nil
+		}
+
+		// 使用安全解析（捕获 panic 防止畸形 HTML 崩溃）
+		results = safeParseBaiduResults(htmlStr)
+		if len(results) > 0 {
+			break
+		}
+
+		// 解析无结果，重试
+		if attempt < maxRetries {
+			time.Sleep(time.Duration(attempt+1)*time.Second + time.Duration(rand.Intn(500))*time.Millisecond)
+			continue
+		}
 	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
-	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return fmt.Sprintf("搜索请求失败: %s", err.Error()), nil
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
-	if err != nil {
-		return fmt.Sprintf("读取搜索结果失败: %s", err.Error()), nil
-	}
-
-	htmlStr := string(body)
-
-	// 检测百度安全验证/验证码页面
-	if strings.Contains(htmlStr, "安全验证") || strings.Contains(htmlStr, "验证码") {
-		return "百度搜索触发安全验证，请稍后再试或减少搜索频率", nil
-	}
-
-	results := parseBaiduResults(htmlStr)
 
 	if len(p.AllowedDomains) > 0 {
 		results = filterByDomains(results, p.AllowedDomains, true)
@@ -59,7 +93,7 @@ func WebSearchTool(_ context.Context, p WebSearchParams) (string, error) {
 	}
 
 	if len(results) == 0 {
-		return fmt.Sprintf("搜索 %q 未找到结果", p.Query), nil
+		return fmt.Sprintf("搜索 %q 未找到结果，请尝试更换关键词", p.Query), nil
 	}
 	if len(results) > 10 {
 		results = results[:10]
@@ -85,6 +119,16 @@ type searchResult struct {
 	Title   string
 	URL     string
 	Snippet string
+}
+
+// safeParseBaiduResults 安全解析百度搜索结果，捕获 panic 防止畸形 HTML 崩溃
+func safeParseBaiduResults(html string) (results []searchResult) {
+	defer func() {
+		if r := recover(); r != nil {
+			results = nil
+		}
+	}()
+	return parseBaiduResults(html)
 }
 
 // parseBaiduResults 解析百度搜索结果 HTML

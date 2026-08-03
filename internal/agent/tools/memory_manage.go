@@ -6,7 +6,8 @@ import (
 	"fmt"
 	"strings"
 
-	"basic_agent/internal/memory"
+	domain "basic_agent/internal/memory/domain"
+	"basic_agent/internal/memory/repository"
 )
 
 type AdminRecallMemoryParams struct {
@@ -15,14 +16,14 @@ type AdminRecallMemoryParams struct {
 	Query        string `json:"query,omitempty" jsonschema:"description=按记忆键或内容进行关键词搜索"`
 }
 
-func AdminRecallMemoryTool(ctx context.Context, params AdminRecallMemoryParams) (string, error) {
-	if managedMemoryService == nil {
+func (d *ToolDeps) AdminRecallMemoryTool(ctx context.Context, params AdminRecallMemoryParams) (string, error) {
+	if d.MemoryService == nil {
 		return "", fmt.Errorf("长期记忆服务未初始化")
 	}
 	if strings.TrimSpace(params.TargetUserID) == "" {
 		return "", fmt.Errorf("目标用户 ID 不能为空")
 	}
-	items, err := listManagedMemories(ctx, params.TargetUserID)
+	items, err := d.listManagedMemories(ctx, params.TargetUserID)
 	if err != nil {
 		return "", fmt.Errorf("检索目标用户记忆失败: %w", err)
 	}
@@ -36,8 +37,8 @@ type AdminSaveMemoryParams struct {
 	Value        string `json:"value" jsonschema:"description=记忆内容"`
 }
 
-func AdminSaveMemoryTool(ctx context.Context, params AdminSaveMemoryParams) (string, error) {
-	if managedMemoryService == nil {
+func (d *ToolDeps) AdminSaveMemoryTool(ctx context.Context, params AdminSaveMemoryParams) (string, error) {
+	if d.MemoryService == nil {
 		return "", fmt.Errorf("长期记忆服务未初始化")
 	}
 	if strings.TrimSpace(params.TargetUserID) == "" {
@@ -47,7 +48,7 @@ func AdminSaveMemoryTool(ctx context.Context, params AdminSaveMemoryParams) (str
 	if err != nil {
 		return "", err
 	}
-	item, err := managedMemoryService.UpsertExplicit(
+	item, err := d.MemoryService.UpsertExplicit(
 		ctx, managedMemoryScope(ctx, params.TargetUserID), key, memoryType, params.Value,
 	)
 	if err != nil {
@@ -63,22 +64,27 @@ type DeleteMemoryParams struct {
 	Key          string `json:"key" jsonschema:"description=要删除的记忆键或记忆 ID"`
 }
 
-func DeleteMemoryTool(ctx context.Context, params DeleteMemoryParams) (string, error) {
-	if managedMemoryService == nil {
+func (d *ToolDeps) DeleteMemoryTool(ctx context.Context, params DeleteMemoryParams) (string, error) {
+	if d.MemoryService == nil {
 		return "", fmt.Errorf("长期记忆服务未初始化")
 	}
+	currentUserID := getUserIDFromCtx(ctx)
 	targetUserID := strings.TrimSpace(params.TargetUserID)
 	if targetUserID == "" {
-		targetUserID = getUserIDFromCtx(ctx)
+		targetUserID = currentUserID
+	}
+	// 跨用户删除必须由管理员执行，否则构成越权删除他人记忆
+	if targetUserID != currentUserID && !isAdminFromCtx(ctx) {
+		return "", fmt.Errorf("无权删除其他用户的记忆")
 	}
 	if targetUserID == "" || strings.TrimSpace(params.Key) == "" {
 		return "", fmt.Errorf("目标用户和记忆键不能为空")
 	}
-	items, err := listManagedMemories(ctx, targetUserID)
+	items, err := d.listManagedMemories(ctx, targetUserID)
 	if err != nil {
 		return "", fmt.Errorf("读取目标用户记忆失败: %w", err)
 	}
-	var target *memory.Memory
+	var target *domain.Memory
 	for index := range items {
 		if items[index].ID == params.Key || items[index].Key == params.Key {
 			target = &items[index]
@@ -88,10 +94,10 @@ func DeleteMemoryTool(ctx context.Context, params DeleteMemoryParams) (string, e
 	if target == nil {
 		return fmt.Sprintf("记忆 %q 不存在", params.Key), nil
 	}
-	err = managedMemoryService.Delete(
+	err = d.MemoryService.Delete(
 		ctx, managedMemoryScope(ctx, targetUserID), target.ID,
 	)
-	if errors.Is(err, memory.ErrMemoryNotFound) {
+	if errors.Is(err, repository.ErrMemoryNotFound) {
 		return fmt.Sprintf("记忆 %q 不存在", params.Key), nil
 	}
 	if err != nil {

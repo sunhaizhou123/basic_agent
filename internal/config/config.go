@@ -7,7 +7,7 @@ import (
 	"strings"
 
 	"basic_agent/internal/ctxmgr"
-	"basic_agent/internal/memory"
+	memoryconfig "basic_agent/internal/memory/config"
 
 	"github.com/joho/godotenv"
 )
@@ -22,9 +22,8 @@ type Config struct {
 	TokenizerPath      string
 	LogLevel           string
 	CORSAllowedOrigins []string
-	SkillsDir          string
 	Context            ctxmgr.ContextConfig
-	Memory             memory.Config
+	Memory             memoryconfig.Config
 }
 
 // Load 从 .env 文件 + 环境变量加载配置
@@ -34,7 +33,7 @@ func Load() *Config {
 	cfg, err := LoadWithError()
 	if err != nil {
 		fmt.Printf("警告: 上下文配置无效，使用默认值: %v\n", err)
-		cfg = loadBaseConfig(ctxmgr.DefaultContextConfig(), memory.DefaultConfig())
+		cfg = loadBaseConfig(ctxmgr.DefaultContextConfig(), memoryconfig.DefaultConfig())
 	}
 	return cfg
 }
@@ -86,7 +85,7 @@ func LoadWithError() (*Config, error) {
 	return loadBaseConfig(contextConfig, memoryConfig), nil
 }
 
-func loadBaseConfig(contextConfig ctxmgr.ContextConfig, memoryConfig memory.Config) *Config {
+func loadBaseConfig(contextConfig ctxmgr.ContextConfig, memoryConfig memoryconfig.Config) *Config {
 
 	cfg := &Config{
 		OpenAIKey:     getEnv("OPENAI_API_KEY", ""),
@@ -96,7 +95,6 @@ func loadBaseConfig(contextConfig ctxmgr.ContextConfig, memoryConfig memory.Conf
 		DBPath:        getEnv("DB_PATH", "./data/agent.db"),
 		TokenizerPath: getEnv("TOKENIZER_PATH", "./data/tokenizer.json"),
 		LogLevel:      getEnv("LOG_LEVEL", "info"),
-		SkillsDir:     getEnv("SKILLS_DIR", ".claude/skills"),
 		Context:       contextConfig,
 		Memory:        memoryConfig,
 	}

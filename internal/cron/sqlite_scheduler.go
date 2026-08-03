@@ -46,6 +46,21 @@ func (s *SQLiteScheduler) Delete(ctx context.Context, jobID string) error {
 	return err
 }
 
+// DeleteForUser deletes a cron job only if it belongs to the specified user.
+// This provides defense-in-depth against unauthorized deletion even if the
+// caller forgets to verify ownership.
+func (s *SQLiteScheduler) DeleteForUser(ctx context.Context, jobID, userID string) error {
+	res, err := s.db.ExecContext(ctx, "DELETE FROM cron_jobs WHERE id = ? AND user_id = ?", jobID, userID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return fmt.Errorf("定时任务 %s 不存在或不属于该用户", jobID)
+	}
+	return nil
+}
+
 func (s *SQLiteScheduler) List(ctx context.Context) []*Job {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, cron, prompt, recurring, durable, user_id, created_at

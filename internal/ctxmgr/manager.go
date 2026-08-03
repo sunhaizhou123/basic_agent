@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"time"
 
 	"basic_agent/internal/logger"
@@ -406,6 +407,53 @@ func (m *Manager) nextSummaryChunk(remaining []contextMessage, previous *schema.
 	return remaining[:end], callMaxTokens, nil
 }
 
+// expandToAtomicGroups ensures that atomic groups are not split across the
+// summary candidate boundary. If a group is partially included in the candidate
+// set, all members of that group are added so the entire group is summarized
+// together (rather than leaving a partial group in the "recent" portion).
+func expandToAtomicGroups(items []contextMessage, candidateIndexes []int) []int {
+	candidateSet := make(map[int]struct{}, len(candidateIndexes))
+	for _, idx := range candidateIndexes {
+		candidateSet[idx] = struct{}{}
+	}
+
+	groups := groupMembersMap(items)
+	expanded := false
+	for _, members := range groups {
+		hasCandidate := false
+		hasNonCandidate := false
+		for _, idx := range members {
+			if _, ok := candidateSet[idx]; ok {
+				hasCandidate = true
+			} else {
+				hasNonCandidate = true
+			}
+			if hasCandidate && hasNonCandidate {
+				break
+			}
+		}
+		if hasCandidate && hasNonCandidate {
+			for _, idx := range members {
+				if _, ok := candidateSet[idx]; !ok {
+					candidateSet[idx] = struct{}{}
+					expanded = true
+				}
+			}
+		}
+	}
+
+	if !expanded {
+		return candidateIndexes
+	}
+
+	result := make([]int, 0, len(candidateSet))
+	for idx := range candidateSet {
+		result = append(result, idx)
+	}
+	slices.Sort(result)
+	return result
+}
+
 func (m *Manager) summaryCandidateIndexes(items []contextMessage, trigger SummaryTriggerDimension) []int {
 	ordinary := make([]int, 0, len(items))
 	total := 0
@@ -441,7 +489,12 @@ func (m *Manager) summaryCandidateIndexes(items []contextMessage, trigger Summar
 	if cut <= 0 {
 		return nil
 	}
-	return ordinary[:cut]
+	candidates := ordinary[:cut]
+	candidates = expandToAtomicGroups(items, candidates)
+	if len(candidates) == 0 {
+		return nil
+	}
+	return candidates
 }
 
 func (m *Manager) summaryOutputTokenBudget(items []contextMessage, candidateSet map[int]struct{}, additionalTokens int) (int, error) {

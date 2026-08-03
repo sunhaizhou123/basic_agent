@@ -82,8 +82,12 @@ func GlobTool(ctx context.Context, p GlobParams) (string, error) {
 
 	// 按修改时间排序
 	sort.Slice(matches, func(i, j int) bool {
-		fi, _ := os.Stat(matches[i])
-		fj, _ := os.Stat(matches[j])
+		fi, errI := os.Stat(matches[i])
+		fj, errJ := os.Stat(matches[j])
+		if errI != nil || errJ != nil {
+			// If either file disappeared, put the accessible one first
+			return errI == nil && errJ != nil
+		}
 		return fi.ModTime().After(fj.ModTime())
 	})
 
@@ -93,8 +97,9 @@ func GlobTool(ctx context.Context, p GlobParams) (string, error) {
 
 	// 限制输出数量
 	if len(matches) > 100 {
+		total := len(matches)
 		matches = matches[:100]
-		return strings.Join(matches, "\n") + fmt.Sprintf("\n... (共 %d 个文件，仅显示前 100 个)", len(matches)), nil
+		return strings.Join(matches, "\n") + fmt.Sprintf("\n... (共 %d 个文件，仅显示前 100 个)", total), nil
 	}
 	return strings.Join(matches, "\n"), nil
 }

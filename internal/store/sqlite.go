@@ -91,20 +91,6 @@ func createAllTables(db *sql.DB) error {
 			expires_at      INTEGER NOT NULL DEFAULT 0,
 			updated_at      INTEGER NOT NULL DEFAULT 0
 		)`,
-		`CREATE TABLE IF NOT EXISTS tasks (
-			id          TEXT PRIMARY KEY,
-			subject     TEXT NOT NULL DEFAULT '',
-			description TEXT NOT NULL DEFAULT '',
-			status      TEXT NOT NULL DEFAULT 'pending',
-			owner       TEXT NOT NULL DEFAULT '',
-			active_form TEXT NOT NULL DEFAULT '',
-			metadata    TEXT NOT NULL DEFAULT '{}',
-			blocked_by  TEXT NOT NULL DEFAULT '[]',
-			blocks      TEXT NOT NULL DEFAULT '[]',
-			created_at  INTEGER NOT NULL DEFAULT 0,
-			updated_at  INTEGER NOT NULL DEFAULT 0,
-			user_id     TEXT NOT NULL DEFAULT ''
-		)`,
 		`CREATE TABLE IF NOT EXISTS cron_jobs (
 			id         TEXT PRIMARY KEY,
 			cron       TEXT NOT NULL DEFAULT '',
@@ -118,6 +104,17 @@ func createAllTables(db *sql.DB) error {
 			run_id TEXT PRIMARY KEY,
 			state  BLOB NOT NULL
 		)`,
+		`CREATE TABLE IF NOT EXISTS background_tasks (
+			id         TEXT PRIMARY KEY,
+			command    TEXT NOT NULL,
+			status     TEXT NOT NULL DEFAULT 'running',
+			output     TEXT NOT NULL DEFAULT '',
+			work_dir   TEXT NOT NULL DEFAULT '',
+			user_id    TEXT NOT NULL DEFAULT '',
+			started_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL DEFAULT 0
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_bg_tasks_user ON background_tasks(user_id, started_at DESC)`,
 	}
 	for _, s := range stmts {
 		if _, err := db.Exec(s); err != nil {
@@ -163,7 +160,14 @@ func migrateApprovalsTable(db *sql.DB) error {
 	}
 
 	// 需要重建表：创建新表 → 复制数据 → 删除旧表 → 重命名
-	_, err = db.Exec(`
+	// 整个迁移放在一个事务中，防止 DROP TABLE 后崩溃导致审批数据全部丢失。
+	tx, err := db.Begin()
+	if err != nil {
+		return fmt.Errorf("开始 approvals 迁移事务失败: %w", err)
+	}
+	defer tx.Rollback()
+
+	_, err = tx.Exec(`
 		CREATE TABLE IF NOT EXISTS approvals_new (
 			approval_id     TEXT PRIMARY KEY,
 			run_id          TEXT NOT NULL DEFAULT '',
@@ -184,11 +188,27 @@ func migrateApprovalsTable(db *sql.DB) error {
 		return fmt.Errorf("创建新 approvals 表失败: %w", err)
 	}
 
-	_, _ = db.Exec(`INSERT OR IGNORE INTO approvals_new SELECT * FROM approvals`)
-	_, _ = db.Exec(`DROP TABLE approvals`)
-	_, err = db.Exec(`ALTER TABLE approvals_new RENAME TO approvals`)
+	// 使用显式列名而非 SELECT *，防止列数/顺序不匹配导致静默数据错位
+	_, err = tx.Exec(`INSERT OR IGNORE INTO approvals_new
+		(approval_id, run_id, user_id, question, tool_name, tool_args, status, reason, created_at, payload_json, capability_hash, expires_at, updated_at)
+		SELECT approval_id, run_id, user_id, question, tool_name, tool_args, status, reason, created_at, payload_json, capability_hash, expires_at, updated_at
+		FROM approvals`)
+	if err != nil {
+		return fmt.Errorf("复制 approvals 数据失败: %w", err)
+	}
+
+	_, err = tx.Exec(`DROP TABLE approvals`)
+	if err != nil {
+		return fmt.Errorf("删除旧 approvals 表失败: %w", err)
+	}
+
+	_, err = tx.Exec(`ALTER TABLE approvals_new RENAME TO approvals`)
 	if err != nil {
 		return fmt.Errorf("重命名 approvals 表失败: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("提交 approvals 迁移事务失败: %w", err)
 	}
 
 	return nil

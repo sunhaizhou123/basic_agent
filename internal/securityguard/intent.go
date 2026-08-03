@@ -128,7 +128,9 @@ func (c *Classifier) classify(
 	case DecisionAllow, DecisionDeny:
 		return result, nil
 	default:
-		return Result{}, fmt.Errorf("invalid security classifier decision %q", payload.Decision)
+		// Fail-closed：无法解析的 LLM 响应（含 prompt 注入攻击输出）默认拒绝，
+		// 而非返回 error 让调用者可能误判为放行。
+		return Result{Decision: DecisionDeny, Reason: fmt.Sprintf("无法解析的安全分类决策 %q（默认拒绝）", payload.Decision)}, nil
 	}
 }
 

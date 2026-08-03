@@ -75,9 +75,15 @@ func NotebookTool(ctx context.Context, p NotebookEditParams) (string, error) {
 			newCell["outputs"] = []any{}
 			newCell["execution_count"] = nil
 		}
-		cells = append(cells, nil)
-		copy(cells[1:], cells[0:])
-		cells[0] = newCell
+		// Insert after the cell with matching CellID; if empty/not found, append at end
+		insertIdx := len(cells)
+		if p.CellID != "" {
+			idx := findCellIndex(cells, p.CellID)
+			if idx >= 0 {
+				insertIdx = idx + 1
+			}
+		}
+		cells = append(cells[:insertIdx], append([]any{newCell}, cells[insertIdx:]...)...)
 		nb["cells"] = cells
 
 	case "delete":
@@ -101,8 +107,14 @@ func NotebookTool(ctx context.Context, p NotebookEditParams) (string, error) {
 		out = append(out, '\n')
 	}
 
-	if err := os.WriteFile(fp, out, 0o644); err != nil {
+	// 原子写入：先写临时文件再 rename，防止写入过程中崩溃损坏 notebook 文件
+	tmp := fp + ".tmp"
+	if err := os.WriteFile(tmp, out, 0o644); err != nil {
 		return fmt.Sprintf("写入 notebook 失败: %s", err.Error()), nil
+	}
+	if err := os.Rename(tmp, fp); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Sprintf("写入 notebook 失败（重命名）: %s", err.Error()), nil
 	}
 
 	return fmt.Sprintf("Notebook %s 已更新（操作: %s）", fp, editMode), nil

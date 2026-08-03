@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>奶包</title>
-    <link rel="stylesheet" href="/web/style.css?v=16">
+    <link rel="stylesheet" href="/web/style.css?v=19">
 </head>
 <body>
     <!-- 登录页 -->
@@ -54,11 +54,10 @@
             <div class="sidebar-section">
                 <div class="sidebar-section-title">快捷功能</div>
                 <div class="sidebar-menu">
-                    <div class="menu-item active" data-tab="chat" onclick="switchTab('chat')">对话</div>
-                    <div class="menu-item" data-tab="skills" onclick="switchTab('skills')">技能</div>
-                    <div class="menu-item" data-tab="tasks" onclick="switchTab('tasks')">任务</div>
+                    <div class="menu-item active" data-tab="chat" onclick="switchTab('chat')" style="display:none">对话</div>
                     <div class="menu-item" data-tab="memory" onclick="switchTab('memory')">记忆</div>
-                    <div class="menu-item" data-tab="admin" onclick="switchTab('admin')">管理</div>
+                    <div class="menu-item admin-only" data-tab="permissions" onclick="switchTab('permissions')">工具权限</div>
+                    <div class="menu-item admin-only" data-tab="admin" onclick="switchTab('admin')">用户权限</div>
                 </div>
             </div>
             <div class="sidebar-section flex-1">
@@ -92,15 +91,11 @@
                         <button onclick="quickSend('我是谁？查看你的记忆中关于我的信息')">🧠 询问记忆</button>
                         <button onclick="quickSend('删除用户 visitor1 的所有对话')">⚠️ 审批操作</button>
                     </div>
-                    <div class="mode-bar" id="mode-bar">
-                        <button class="mode-btn" data-mode="plan" onclick="setMode('plan')" title="只做计划，不修改代码">plan mode</button>
-                        <button class="mode-btn" data-mode="accept_edits" onclick="setMode('accept_edits')" title="同一批文件修改合并为一次审批；额外命令或高风险操作仍需单独审批">accept edits</button>
-                        <button class="mode-btn" data-mode="auto" onclick="setMode('auto')" title="所有操作直接执行">auto mode</button>
-                    </div>
+
                     <div class="input-row" id="input-row">
                         <input type="file" id="image-input" accept="image/png,image/jpeg,image/gif,image/webp,.pdf,.docx" multiple hidden onchange="handleImageSelect(event)">
                         <button class="btn-attach" id="btn-attach" onclick="document.getElementById('image-input').click()" title="上传图片">📎</button>
-                        <input type="text" id="chat-input" placeholder="发消息... (输入 / 调用技能, Shift+Tab 切换模式)" onkeydown="handleChatInputKey(event)">
+                        <input type="text" id="chat-input" placeholder="发消息... (输入消息)" onkeydown="handleChatInputKey(event)">
                         <button class="btn-send" id="btn-send" onclick="sendMessage()">➤</button>
                         <button class="btn-stop hidden" id="btn-stop" onclick="stopStreaming()" title="停止生成">
                             <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
@@ -114,22 +109,6 @@
                 </div>
             </div>
 
-            <div id="skills-panel" class="panel">
-                <div class="panel-header"><h2>技能列表</h2><button onclick="loadSkills()" class="btn-refresh">刷新</button></div>
-                <p class="panel-desc">所有可用技能，点击技能卡片可在对话中调用。也可在聊天框输入 <code>/技能名</code> 直接调用。</p>
-                <div class="skills-grid" id="skills-list"><div class="empty-state">加载中...</div></div>
-            </div>
-
-            <div id="tasks-panel" class="panel">
-                <div class="panel-header"><h2>任务管理</h2><button onclick="loadTasks()" class="btn-refresh">刷新</button></div>
-                <p class="panel-desc">创建和跟踪任务进度。支持 pending / in_progress / completed 状态流转。</p>
-                <div class="task-form">
-                    <input type="text" id="task-subject" placeholder="任务标题">
-                    <input type="text" id="task-desc" placeholder="任务描述（可选）">
-                    <button onclick="createTask()" class="btn-primary-sm">创建</button>
-                </div>
-                <div class="task-list" id="task-list"><div class="empty-state">暂无任务</div></div>
-            </div>
 
             <div id="memory-panel" class="panel">
                 <div class="panel-header"><h2>偏好与记忆</h2></div>
@@ -138,7 +117,7 @@
                 <!-- 偏好区域 -->
                 <div class="pref-section">
                     <h3>我的偏好</h3>
-                    <div class="pref-input-row">
+                    <div class="pref-input-row admin-only">
                         <input type="text" id="pref-text" placeholder="用自然语言描述偏好，如：我喜欢用Python，回答简洁点">
                         <button onclick="parseAndSavePreference()" class="btn-primary-sm">智能记录</button>
                     </div>
@@ -151,7 +130,7 @@
                 <div class="other-mem-section" id="other-mem-section">
                     <h3>其他记忆</h3>
                     <div class="memory-grid" id="memory-list-other"></div>
-                    <div class="memory-form">
+                    <div class="memory-form admin-only">
                         <select id="mem-category" aria-label="记忆类别">
                             <option value="fact">事实</option>
                             <option value="habit">习惯</option>
@@ -173,17 +152,21 @@
                 </div>
             </div>
 
-            <div id="admin-panel" class="panel">
-                <div class="panel-header"><h2>用户与权限管理</h2></div>
-                <p class="panel-desc">管理员可管理用户角色。权限数据由后端 ACL 与工具风险策略实时提供。</p>
-                <div id="user-list" class="user-list"></div>
+
+            <div id="permissions-panel" class="panel">
+                <div class="panel-header"><h2>权限管理</h2><button onclick="loadPermissions()" class="btn-refresh">刷新</button></div>
+                <p class="panel-desc">管理各角色对工具的访问权限。仅管理员可见此页面。</p>
                 <div class="perm-table-wrap">
-                    <h3>权限差异</h3>
-                    <table class="perm-table">
-                        <thead><tr><th>工具</th><th>admin</th><th>visitor</th><th>HITL</th><th>类型</th></tr></thead>
-                        <tbody id="perm-table-body"></tbody>
+                    <table class="perm-table perm-interactive">
+                        <thead><tr><th>工具</th><th>admin</th><th>visitor</th><th>类型</th><th>需要审批</th></tr></thead>
+                        <tbody id="perm-manage-body"></tbody>
                     </table>
                 </div>
+            </div>
+            <div id="admin-panel" class="panel">
+                <div class="panel-header"><h2>用户管理</h2></div>
+                <p class="panel-desc">管理员可管理用户角色。权限配置请前往「权限管理」页面。</p>
+                <div id="user-list" class="user-list"></div>
             </div>
         </main>
     </div>
@@ -207,6 +190,6 @@
         </div>
     </div>
 
-    <script src="/web/app.js?v=17"></script>
+    <script src="/web/app.js?v=22"></script>
 </body>
 </html>

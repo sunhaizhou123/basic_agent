@@ -221,6 +221,10 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC'
     border-left-color: #e74c3c;
     background: rgba(231,76,60,0.04);
 }
+.agent-card.supervisor-direct {
+    border-left-color: #8e44ad;
+    background: rgba(142,68,173,0.06);
+}
 .agent-line-icon {
     font-size: 11px;
     flex-shrink: 0;
@@ -249,19 +253,8 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC'
     white-space: nowrap;
 }
 .agent-card.done .agent-line-state { color: #27ae60; }
-.agent-card.error .agent-line-state { color: #e74c3c; }
+.agent-card.error .agent-line-state { color: #e74c3c; white-space: normal; overflow-wrap: anywhere; }
 .agent-activity.activity-complete .agent-card { transition: opacity 0.2s ease; }
-.agent-mode-badge {
-    font-size: 9px;
-    font-weight: 700;
-    padding: 1px 4px;
-    border-radius: 3px;
-    letter-spacing: 0.5px;
-    white-space: nowrap;
-}
-.agent-mode-badge.mode-plan { background: #3498db22; color: #3498db; }
-.agent-mode-badge.mode-accept_edits { background: #f39c1222; color: #f39c12; }
-.agent-mode-badge.mode-auto { background: #27ae6022; color: #27ae60; }
 
 /* 工具调用行：同一行内横向排列 */
 .agent-line-tools {
@@ -303,6 +296,7 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC'
 }
 .tool-call-status.pending { color: var(--primary); }
 .tool-call-status.done { color: #27ae60; }
+.tool-call-status.error { color: #e74c3c; }
 
 /* HITL 恢复内联 Agent 状态 */
 .agent-status-inline .agent-status-container { padding: 0; margin-top: 2px; }
@@ -338,33 +332,6 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC'
 .quick-actions button:hover { border-color: var(--primary); color: var(--primary); background: var(--primary-bg); }
 
 /* 审批模式选择栏 */
-.mode-bar {
-    display: flex;
-    gap: 4px;
-    padding: 0 0 10px;
-    justify-content: center;
-}
-.mode-btn {
-    padding: 4px 12px;
-    border: 1px solid var(--border);
-    background: var(--card-bg);
-    border-radius: 14px;
-    font-size: 11px;
-    cursor: pointer;
-    color: var(--text-muted);
-    transition: all 0.15s;
-    font-weight: 400;
-}
-.mode-btn:hover {
-    border-color: var(--primary);
-    color: var(--primary);
-}
-.mode-btn.active {
-    background: var(--primary);
-    color: #fff;
-    border-color: var(--primary);
-    font-weight: 500;
-}
 /* 不同模式下的 input-row 边框颜色提示 */
 .input-row.mode-plan { border-color: #3498db; }
 .input-row.mode-plan:focus-within { box-shadow: 0 0 0 2px rgba(52,152,219,0.12); }
@@ -390,43 +357,6 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC'
 .context-bar-fill.warn { background: var(--warning); }
 .context-bar-fill.danger { background: var(--danger); }
 .context-info { font-size: 11px; color: var(--text-muted); text-align: right; margin-top: 2px; }
-
-/* ====== 技能 ====== */
-.skills-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; padding: 0 24px; overflow-y: auto; flex: 1; }
-.skill-card { background: var(--card-bg); padding: 16px; border-radius: var(--radius-sm); border: 1px solid var(--border); cursor: pointer; transition: all 0.15s; }
-.skill-card:hover { border-color: var(--primary); box-shadow: 0 2px 8px rgba(108,92,231,0.1); transform: translateY(-1px); }
-.skill-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
-.skill-name { font-weight: 600; font-size: 14px; color: var(--text); }
-.skill-cmd { font-size: 11px; font-family: 'SF Mono', 'Consolas', 'Monaco', monospace; color: var(--primary); background: var(--primary-bg); padding: 2px 8px; border-radius: 10px; }
-.skill-desc { font-size: 12px; color: var(--text-muted); line-height: 1.5; }
-
-/* ====== 任务 ====== */
-.task-form { display: flex; gap: 8px; padding: 0 24px 16px; align-items: center; }
-.task-form input { flex: 1; padding: 10px 14px; border: 1px solid var(--input-border); border-radius: var(--radius-sm); font-size: 14px; outline: none; }
-.task-form input:focus { border-color: var(--primary); }
-.task-list { padding: 0 24px; overflow-y: auto; flex: 1; }
-.task-item { background: var(--card-bg); border: 1px solid var(--border); border-radius: var(--radius-sm); margin-bottom: 8px; overflow: hidden; }
-.task-header { display: flex; align-items: center; justify-content: space-between; padding: 14px 16px; cursor: pointer; transition: background 0.1s; }
-.task-header:hover { background: var(--sidebar-hover); }
-.task-subject { font-weight: 500; font-size: 14px; }
-.task-detail { padding: 0 16px 14px; border-top: 1px solid var(--border); }
-.task-detail.hidden { display: none; }
-.task-desc { font-size: 13px; color: var(--text-muted); margin: 10px 0; line-height: 1.6; }
-.task-actions { display: flex; gap: 8px; margin-top: 8px; }
-
-/* 状态徽章 */
-.status-badge { font-size: 11px; padding: 3px 10px; border-radius: 10px; font-weight: 600; white-space: nowrap; }
-.status-badge.pending { background: var(--status-pending-bg); color: var(--status-pending); }
-.status-badge.in_progress { background: var(--status-in-progress-bg); color: var(--status-in-progress); }
-.status-badge.completed { background: var(--status-completed-bg); color: var(--status-completed); }
-.status-badge.deleted { background: var(--status-deleted-bg); color: var(--status-deleted); }
-
-/* 任务操作按钮 */
-.btn-task-action { padding: 6px 14px; border: none; border-radius: var(--radius-sm); font-size: 12px; cursor: pointer; font-weight: 500; transition: opacity 0.15s; }
-.btn-task-action:hover { opacity: 0.85; }
-.btn-start { background: var(--status-in-progress); color: #fff; }
-.btn-complete { background: var(--status-completed); color: #fff; }
-.btn-delete-task { background: var(--status-deleted); color: #fff; }
 
 /* ====== 偏好与记忆 ====== */
 .pref-section { padding: 0 24px; }
@@ -466,23 +396,25 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC'
 .user-name { font-weight: 600; margin-right: 12px; }
 .role-badge { padding: 3px 10px; border-radius: 12px; font-size: 12px; font-weight: 600; }
 .role-badge.admin { background: var(--primary-bg); color: var(--primary); }
-.role-badge.developer { background: #e3f2fd; color: #1976d2; }
 .role-badge.visitor { background: #fff3e0; color: #e67e22; }
 .role-select { padding: 6px 10px; border: 1px solid var(--input-border); border-radius: var(--radius-sm); font-size: 13px; outline: none; }
 .perm-table-wrap { margin: 20px 24px; overflow-x: auto; }
 .perm-table-wrap h3 { font-size: 14px; font-weight: 600; margin-bottom: 10px; }
 .perm-table { width: 100%; border-collapse: collapse; background: var(--card-bg); border-radius: var(--radius-sm); overflow: hidden; }
-.perm-table th, .perm-table td { padding: 10px 16px; text-align: center; border-bottom: 1px solid var(--border); }
+.perm-table th, .perm-table td { padding: 10px 16px; text-align: center; border-bottom: 1px solid var(--border); font-size: 13px; }
 .perm-table th { background: #f0f0f5; font-size: 12px; color: var(--text-muted); font-weight: 600; }
-.perm-table td:first-child { text-align: left; font-weight: 500; font-size: 13px; }
+.perm-table td:first-child { text-align: left; font-weight: 500; }
 .yes { color: var(--success); font-weight: 600; }
 .no { color: var(--danger); font-weight: 600; }
-.hitl { color: var(--warning); }
-.readonly { color: var(--primary); font-size: 12px; }
-.destructive { color: var(--danger); font-size: 12px; font-weight: 600; }
+.hitl { color: var(--danger); font-weight: 600; }
+.no-approval { color: var(--success); font-weight: 600; }
+.muted { color: var(--text-muted); }
+.perm-type { font-weight: 500; }
+.readonly { color: var(--primary); }
+.write { color: var(--text); }
 .streaming-cursor { color: var(--primary); opacity: 0.7; font-weight: normal; }
 @keyframes cursor-blink-anim { 0%,100%{opacity:1} 50%{opacity:0.3} }
-.streaming-cursor { animation: cursor-blink-anim 1s ease-in-out infinite; }
+.streaming-cursor, .cursor-blink { animation: cursor-blink-anim 1s ease-in-out infinite; }
 .tool-id { font-size: 11px; color: var(--text-muted); font-family: 'SF Mono', 'Consolas', 'Monaco', monospace; margin-left: 4px; }
 
 /* ====== 审批卡片（内联在对话中） ====== */
@@ -508,6 +440,9 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC'
 .approval-decision.accepted { color: var(--success); }
 .approval-decision.rejected { color: var(--danger); }
 .approval-decision.suggested { color: var(--primary); }
+.approval-decision.approval-failure { align-items: flex-start; flex-direction: column; gap: 2px; line-height: 1.5; }
+.approval-failure-title { font-weight: 600; }
+.approval-failure-detail { color: var(--text-muted); font-weight: 400; overflow-wrap: anywhere; }
 .btn-approve { padding: 8px 24px; background: var(--success); color: #fff; border: none; border-radius: var(--radius-sm); cursor: pointer; font-size: 13px; font-weight: 500; transition: opacity 0.15s; }
 .btn-approve:hover { opacity: 0.85; }
 .btn-reject { padding: 8px 24px; background: var(--danger); color: #fff; border: none; border-radius: var(--radius-sm); cursor: pointer; font-size: 13px; font-weight: 500; transition: opacity 0.15s; }
@@ -571,28 +506,6 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC'
 .msg-doc-tag { display: inline-flex; align-items: center; gap: 4px; padding: 4px 10px; background: rgba(255,255,255,0.2); border-radius: var(--radius-sm); font-size: 12px; }
 
 /* ====== 模式切换提示 ====== */
-.mode-toast {
-    position: fixed;
-    bottom: 80px;
-    left: 50%;
-    transform: translateX(-50%) translateY(20px);
-    padding: 8px 20px;
-    border-radius: 20px;
-    font-size: 13px;
-    font-weight: 600;
-    color: #fff;
-    background: rgba(0,0,0,0.72);
-    backdrop-filter: blur(6px);
-    opacity: 0;
-    transition: opacity 0.25s, transform 0.25s;
-    pointer-events: none;
-    z-index: 1000;
-    white-space: nowrap;
-}
-.mode-toast.visible {
-    opacity: 1;
-    transform: translateX(-50%) translateY(0);
-}
 
 /* ========== 计划执行进度卡片 ========== */
 .plan-card {
@@ -689,3 +602,14 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC'
     font-size: 10px;
     flex-shrink: 0;
 }
+
+/* 权限管理页面样式 */
+.perm-interactive { table-layout: fixed; }
+.perm-toggle { text-align: center; }
+.switch { position: relative; display: inline-block; width: 36px; height: 20px; }
+.switch input { opacity: 0; width: 0; height: 0; }
+.slider { position: absolute; cursor: pointer; top: 0; left: 0; right: 0; bottom: 0; background-color: #ccc; border-radius: 20px; transition: .3s; }
+.slider:before { position: absolute; content: ""; height: 14px; width: 14px; left: 3px; bottom: 3px; background-color: white; border-radius: 50%; transition: .3s; }
+input:checked + .slider { background-color: #27ae60; }
+input:checked + .slider:before { transform: translateX(16px); }
+input:disabled + .slider { opacity: 0.5; cursor: not-allowed; }

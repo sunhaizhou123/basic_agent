@@ -6,7 +6,7 @@ import (
 	"sort"
 	"strings"
 
-	"basic_agent/internal/memory"
+	domain "basic_agent/internal/memory/domain"
 )
 
 type SavePreferenceParams struct {
@@ -16,8 +16,8 @@ type SavePreferenceParams struct {
 
 type ListPreferenceParams struct{}
 
-func SavePreferenceTool(ctx context.Context, params SavePreferenceParams) (string, error) {
-	if managedMemoryService == nil {
+func (d *ToolDeps) SavePreferenceTool(ctx context.Context, params SavePreferenceParams) (string, error) {
+	if d.MemoryService == nil {
 		return "", fmt.Errorf("长期记忆服务未初始化")
 	}
 	userID := getUserIDFromCtx(ctx)
@@ -28,7 +28,7 @@ func SavePreferenceTool(ctx context.Context, params SavePreferenceParams) (strin
 	if err != nil {
 		return "", err
 	}
-	item, err := managedMemoryService.UpsertExplicit(
+	item, err := d.MemoryService.UpsertExplicit(
 		ctx, managedMemoryScope(ctx, userID), key, memoryType, params.Value,
 	)
 	if err != nil {
@@ -39,15 +39,15 @@ func SavePreferenceTool(ctx context.Context, params SavePreferenceParams) (strin
 	), nil
 }
 
-func ListPreferenceTool(ctx context.Context, _ ListPreferenceParams) (string, error) {
-	if managedMemoryService == nil {
+func (d *ToolDeps) ListPreferenceTool(ctx context.Context, _ ListPreferenceParams) (string, error) {
+	if d.MemoryService == nil {
 		return "", fmt.Errorf("长期记忆服务未初始化")
 	}
 	userID := getUserIDFromCtx(ctx)
 	if userID == "" {
 		return "", fmt.Errorf("无法获取用户身份")
 	}
-	items, err := listManagedMemories(ctx, userID)
+	items, err := d.listManagedMemories(ctx, userID)
 	if err != nil {
 		return "", fmt.Errorf("读取偏好失败: %w", err)
 	}
@@ -57,7 +57,7 @@ func ListPreferenceTool(ctx context.Context, _ ListPreferenceParams) (string, er
 	}
 	var preferences []preference
 	for _, item := range items {
-		if item.Type != memory.TypeUserPreference || managedMemoryCategory(item) != "preference" {
+		if item.Type != domain.TypeUserPreference || managedMemoryCategory(item) != "preference" {
 			continue
 		}
 		preferences = append(preferences, preference{

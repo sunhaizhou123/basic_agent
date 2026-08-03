@@ -11,7 +11,7 @@ import (
 // ReadParams 读取文件参数
 type ReadParams struct {
 	FilePath string `json:"file_path" jsonschema:"description=文件绝对路径"`
-	Offset   int    `json:"offset,omitempty" jsonschema:"description=起始行号（从0开始）"`
+	Offset   int    `json:"offset,omitempty" jsonschema:"description=起始行号（从1开始）"`
 	Limit    int    `json:"limit,omitempty" jsonschema:"description=读取行数，0表示全部"`
 }
 

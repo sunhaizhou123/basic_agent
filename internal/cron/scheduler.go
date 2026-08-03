@@ -25,7 +25,9 @@ type Scheduler interface {
 	Create(ctx context.Context, job *Job) (string, error)
 	// Delete 删除定时任务
 	Delete(ctx context.Context, jobID string) error
-	// List 列出所有定时任务
+	// DeleteForUser deletes a cron job only if it belongs to the specified user.
+	DeleteForUser(ctx context.Context, jobID, userID string) error
+	// List 列出所有定时任务（仅限管理用途，面向用户请用 ListByUser）
 	List(ctx context.Context) []*Job
 	// Get 获取指定定时任务
 	Get(ctx context.Context, jobID string) (*Job, error)
@@ -60,6 +62,17 @@ func (s *InMemoryScheduler) Create(_ context.Context, job *Job) (string, error) 
 func (s *InMemoryScheduler) Delete(_ context.Context, jobID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	delete(s.jobs, jobID)
+	return nil
+}
+
+func (s *InMemoryScheduler) DeleteForUser(_ context.Context, jobID, userID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	j, ok := s.jobs[jobID]
+	if !ok || j.UserID != userID {
+		return fmt.Errorf("定时任务 %s 不存在或不属于该用户", jobID)
+	}
 	delete(s.jobs, jobID)
 	return nil
 }

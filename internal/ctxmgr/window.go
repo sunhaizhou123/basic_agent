@@ -41,10 +41,10 @@ func trimMessagesByMessageLimit(items []contextMessage, maxMessages int) ([]cont
 		if !isSummaryMessage(items[index].Message) {
 			continue
 		}
-		if messageCount < maxMessages {
-			selected[index] = true
-			messageCount++
-		}
+		// Summary represents compressed historical context, not a new message;
+		// do not count it against maxMessages so that the full quota is
+		// available for ordinary messages.
+		selected[index] = true
 		break
 	}
 
@@ -58,6 +58,8 @@ func trimMessagesByMessageLimit(items []contextMessage, maxMessages int) ([]cont
 		selected[index] = true
 		messageCount++
 	}
+
+	ensureAtomicGroups(items, selected)
 
 	result, stats, _ := selectContextMessages(items, selected)
 	return result, stats

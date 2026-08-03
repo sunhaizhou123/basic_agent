@@ -8,17 +8,43 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// ACLInterceptor 框架统一拦截——集中校验逻辑，新增工具无需手写校验
-func ACLInterceptor(ctx context.Context, toolName string) error {
+// ACLInterceptor 框架统一拦截——集中校验逻辑，新增工具无需手写校验。
+// When a ToolMetaProvider is available, it derives the decision from ToolMeta
+// flags; otherwise it falls back to the static rolePermissions map.
+// If an overrideStore is supplied, admin-configured overrides take precedence.
+func ACLInterceptor(ctx context.Context, toolName string, metaProvider ...ToolMetaProvider) error {
 	ac := GetAuthContext(ctx)
 	if ac == nil {
 		return ErrUnauthorized
 	}
-	if !HasPermission(ac.Role, toolName) {
+
+	var provider ToolMetaProvider
+	if len(metaProvider) > 0 && metaProvider[0] != nil {
+		provider = metaProvider[0]
+	}
+
+	if !EffectivePermission(ctx, ac.Role, toolName, provider, nil) {
 		return &PermissionDeniedError{
-			Tool: toolName,
-			Role: ac.Role,
-			Msg:  "您没有权限调用工具 " + toolName,
+			Tool: toolName, Role: ac.Role,
+			Msg: "您没有权限调用工具 " + toolName,
+		}
+	}
+	return nil
+}
+
+// ACLInterceptorWithOverrides is like ACLInterceptor but also consults an
+// admin-configured override store. Overrides take precedence over the
+// meta-driven and static map logic.
+func ACLInterceptorWithOverrides(ctx context.Context, toolName string, metaProvider ToolMetaProvider, overrideStore ToolPermissionStore) error {
+	ac := GetAuthContext(ctx)
+	if ac == nil {
+		return ErrUnauthorized
+	}
+
+	if !EffectivePermission(ctx, ac.Role, toolName, metaProvider, overrideStore) {
+		return &PermissionDeniedError{
+			Tool: toolName, Role: ac.Role,
+			Msg: "您没有权限调用工具 " + toolName,
 		}
 	}
 	return nil
@@ -86,11 +112,9 @@ func extractToken(c *gin.Context) string {
 }
 
 func findUserBySession(userStore UserStore, ctx context.Context, sess *Session) (*User, bool) {
-	users := userStore.List(ctx)
-	for _, u := range users {
-		if u.ID == sess.UserID {
-			return u, true
-		}
+	user, err := userStore.GetByID(ctx, sess.UserID)
+	if err != nil {
+		return nil, false
 	}
-	return nil, false
+	return user, true
 }

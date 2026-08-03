@@ -19,14 +19,24 @@ const (
 	defaultAgentDBPath = "./data/agent.db"
 )
 
+// SafePath is the exported form of safePath for use by ToolExecutor preflight
+// validation. It validates that rawPath is accessible within the sandbox without
+// actually performing any file operation. Returns nil if the path is allowed.
+func SafePath(ctx context.Context, rawPath string) error {
+	_, err := safePath(ctx, rawPath)
+	return err
+}
+
 // safePath 校验文件工具使用的路径，并返回解析符号链接后的绝对路径。
 //
 // 安全策略（始终生效）：
 //   - 拒绝空路径、相对路径和包含 .. 的路径
 //   - 解析符号链接/junction
+//   - 所有路径限制在沙箱根目录内：ALLOWED_DIR 显式配置时使用该目录，
+//     否则回退到服务器启动时的工作目录。不再允许任意绝对路径。
 //
 // 访问控制分层：
-//   - safePath 只做路径格式和链接解析校验，不做业务级拒绝
+//   - safePath 只做路径格式、链接解析和沙箱边界校验，不做业务级拒绝
 //   - visitor 访问 Agent 自身数据（.env、数据库、密钥等）→ 直接拒绝
 //   - 其余所有路径 → 通过 ACL + HITL 审批链处理
 func safePath(ctx context.Context, rawPath string) (string, error) {
@@ -52,34 +62,20 @@ func safePath(ctx context.Context, rawPath string) (string, error) {
 		return "", err
 	}
 
-	// ALLOWED_DIR 模式：限制在配置的根目录内（沙箱部署场景）
-	if configured := os.Getenv(allowedDirEnv); configured != "" {
-		resolved, err := safePathConfined(targetAbs, rawPath)
-		if err != nil {
-			return "", err
-		}
-		// 对解析后的真实路径也做 Agent 数据检查（防止 symlink 别名绕过）
-		if resolved != targetAbs {
-			if err := checkAgentDataAccess(ctx, resolved); err != nil {
-				return "", err
-			}
-		}
-		return resolved, nil
-	}
-
-	// 默认模式：允许任意绝对路径，仅做链接解析
-	targetReal, err := resolveWithExistingAncestor(targetAbs)
+	// 沙箱模式：所有文件操作限制在配置的根目录内。
+	// ALLOWED_DIR 显式配置时使用该目录；未配置时回退到服务器启动时
+	// 的工作目录（由 allowedRoot() 决定），而不是允许任意绝对路径。
+	resolved, err := safePathConfined(targetAbs, rawPath)
 	if err != nil {
-		// 路径尚不存在（如 write 工具创建新文件）：返回词法路径
-		return targetAbs, nil
+		return "", err
 	}
 	// 对解析后的真实路径也做 Agent 数据检查（防止 symlink 别名绕过）
-	if targetReal != targetAbs {
-		if err := checkAgentDataAccess(ctx, targetReal); err != nil {
+	if resolved != targetAbs {
+		if err := checkAgentDataAccess(ctx, resolved); err != nil {
 			return "", err
 		}
 	}
-	return targetReal, nil
+	return resolved, nil
 }
 
 // checkAgentDataAccess 阻止 visitor 角色访问 Agent 自身的系统数据。

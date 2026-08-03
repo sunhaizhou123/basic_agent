@@ -22,17 +22,9 @@ type CronDeleteParams struct {
 // CronListParams 列出定时任务参数
 type CronListParams struct{}
 
-// cronScheduler 全局调度器（由 main.go 通过 SetCronScheduler 注入）
-var cronScheduler cron.Scheduler
-
-// SetCronScheduler 设置定时任务调度器
-func SetCronScheduler(s cron.Scheduler) {
-	cronScheduler = s
-}
-
 // CronCreateTool 创建定时任务
-func CronCreateTool(ctx context.Context, p CronCreateParams) (string, error) {
-	if cronScheduler == nil {
+func (d *ToolDeps) CronCreateTool(ctx context.Context, p CronCreateParams) (string, error) {
+	if d.CronScheduler == nil {
 		return "定时任务调度器未初始化", nil
 	}
 	job := &cron.Job{
@@ -41,7 +33,7 @@ func CronCreateTool(ctx context.Context, p CronCreateParams) (string, error) {
 		Recurring: p.Recurring,
 		UserID:    getUserIDFromCtx(ctx),
 	}
-	id, err := cronScheduler.Create(ctx, job)
+	id, err := d.CronScheduler.Create(ctx, job)
 	if err != nil {
 		return fmt.Sprintf("创建定时任务失败: %s", err.Error()), nil
 	}
@@ -53,32 +45,41 @@ func CronCreateTool(ctx context.Context, p CronCreateParams) (string, error) {
 }
 
 // CronDeleteTool 删除定时任务（验证用户隔离）
-func CronDeleteTool(ctx context.Context, p CronDeleteParams) (string, error) {
-	if cronScheduler == nil {
+func (d *ToolDeps) CronDeleteTool(ctx context.Context, p CronDeleteParams) (string, error) {
+	if d.CronScheduler == nil {
 		return "定时任务调度器未初始化", nil
 	}
 	// 先获取任务验证归属
-	job, err := cronScheduler.Get(ctx, p.ID)
+	job, err := d.CronScheduler.Get(ctx, p.ID)
 	if err != nil {
 		return fmt.Sprintf("获取定时任务失败: %s", err.Error()), nil
 	}
 	userID := getUserIDFromCtx(ctx)
-	if !isAdminFromCtx(ctx) && job.UserID != userID {
+	isAdmin := isAdminFromCtx(ctx)
+	if !isAdmin && job.UserID != userID {
 		return "无权删除该定时任务", nil
 	}
-	if err := cronScheduler.Delete(ctx, p.ID); err != nil {
-		return fmt.Sprintf("删除定时任务失败: %s", err.Error()), nil
+	// admin 使用无 owner 校验的 Delete（可删除他人任务），
+	// 非 admin 使用 DeleteForUser（defense-in-depth，确保只能删自己的）
+	if isAdmin {
+		if err := d.CronScheduler.Delete(ctx, p.ID); err != nil {
+			return fmt.Sprintf("删除定时任务失败: %s", err.Error()), nil
+		}
+	} else {
+		if err := d.CronScheduler.DeleteForUser(ctx, p.ID, userID); err != nil {
+			return fmt.Sprintf("删除定时任务失败: %s", err.Error()), nil
+		}
 	}
 	return fmt.Sprintf("定时任务 %s 已删除", p.ID), nil
 }
 
 // CronListTool 列出当前用户的定时任务
-func CronListTool(ctx context.Context, _ CronListParams) (string, error) {
-	if cronScheduler == nil {
+func (d *ToolDeps) CronListTool(ctx context.Context, _ CronListParams) (string, error) {
+	if d.CronScheduler == nil {
 		return "定时任务调度器未初始化", nil
 	}
 	userID := getUserIDFromCtx(ctx)
-	jobs := cronScheduler.ListByUser(ctx, userID)
+	jobs := d.CronScheduler.ListByUser(ctx, userID)
 	if len(jobs) == 0 {
 		return "当前无定时任务", nil
 	}

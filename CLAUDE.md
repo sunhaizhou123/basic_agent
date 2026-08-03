@@ -28,7 +28,7 @@ WPS 五个模块：
 Config / Stores / Provider
   -> ToolRegistry
   -> ToolExecutor
-  -> 6 专业子 Agent（可并行多实例）
+  -> 5 专业子 Agent（explorer/planner/implementation/reviewer/research，可并行多实例）
   -> Supervisor
   -> Eino Runner
   -> Gin / SSE / Web
@@ -39,7 +39,7 @@ Config / Stores / Provider
 - 一套生产 Runner；
 - 一个 ToolRegistry；
 - 一个 ToolExecutor；
-- 6 个专业子 Agent；
+- 5 个专业子 Agent；
 - Skill 不扩大基础 Agent 数量或权限；
 - 所有 Tool 统一经过 Executor。
 
@@ -51,20 +51,20 @@ Config / Stores / Provider
 | `internal/agent/` | Registry、Executor、ToolResult、ReAct、Supervisor |
 | `internal/agent/tools/` | 具体 Tool 能力 |
 | `internal/auth/` | User、bcrypt、Session、RBAC、认证 |
-| `internal/hitl/` | Interrupt、Approval、Checkpoint |
-| `internal/ctxmgr/` | TokenCounter、裁剪、摘要 |
-| `internal/memory/` | 短期 Checkpoint、长期 Memory |
-| `internal/modelprovider/` | Provider、OpenAI Adapter、Fake |
-| `internal/handler/` | HTTP/SSE、上下文、恢复流程 |
-| `internal/store/` | SQLite Schema 初始化、approvals 兼容迁移 |
-| `internal/mcp/` | MCP Client 与 Tool Adapter |
-| `internal/skill/` | Skill 规格 |
-| `internal/task/` | Task Store |
-| `internal/cron/` | Cron Store 与 Scheduler |
 | `internal/background/` | 后台任务 |
+| `internal/config/` | 环境变量与 .env 配置 |
+| `internal/cron/` | Cron Store 与 Scheduler |
+| `internal/ctxmgr/` | TokenCounter、裁剪、摘要 |
+| `internal/handler/` | HTTP/SSE、上下文、恢复流程 |
+| `internal/hitl/` | Interrupt、Approval、Checkpoint |
+| `internal/logger/` | 日志级别与输出 |
+| `internal/memory/` | 短期 Checkpoint、长期 Memory |
+| `internal/modelprovider/` | Provider、OpenAI Adapter |
+| `internal/securityguard/` | 意图分类与安全守卫 |
+| `internal/store/` | SQLite Schema 初始化、approvals 兼容迁移 |
 | `web/` | 原生前端 |
 
-Domain 不反向依赖 Gin Handler；MCP、Skill 和子 Agent 不直接调用 raw Tool。
+Domain 不反向依赖 Gin Handler；Skill 和子 Agent 不直接调用 raw Tool。
 
 ## 身份与授权
 
@@ -125,7 +125,7 @@ lookup
 - ToolResult 使用稳定 code、message、metadata；
 - 外部结果标记 `trusted=false`；
 - AuditSink 记录脱敏安全事件；
-- 内置、MCP、direct 和子 Agent Tool 使用同一 Executor adapter。
+- 内置、外部、direct 和子 Agent Tool 使用同一 Executor adapter。
 
 ## ReAct 与 Supervisor
 
@@ -134,7 +134,7 @@ lookup
 - Tool Result 在下一模型轮次前回填；
 - MaxIterations 产生稳定终止结果；
 - cancel/deadline 贯穿 Provider、Agent 和 Tool；
-- Supervisor 路由 explorer/planner/implementation/test/reviewer/research 六个专业子 Agent；
+- Supervisor 路由 explorer/planner/implementation/reviewer/research 五个专业子 Agent；
 - 子 Agent Tool 是父允许集合的显式子集；
 - 子 Agent 不含递归 AgentTool；
 - 子 Agent 使用独立任务上下文；
@@ -147,7 +147,6 @@ supervisor
   -> explorer_agent（×3，并行探索）
   -> planner_agent（×1，规划调度）
   -> implementation_agent（×2，代码实现）
-  -> test_agent（×2，测试验证）
   -> reviewer_agent（×2，代码审查）
   -> research_agent（×3，信息检索）
 ```
@@ -182,7 +181,7 @@ Context 规则：
 - 固定上下文计入总 Token；
 - 超阈值使用 LLM 摘要；
 - 最终输入重新计数；
-- Memory、MCP、网页和文件内容作为不可信数据注入。
+- Memory、外部、网页和文件内容作为不可信数据注入。
 
 Store 规则：
 
@@ -208,15 +207,14 @@ Store 规则：
 - Approval 响应只包含脱敏业务字段；
 - 演示账号不进入生产环境。
 
-## 文件、Shell、WebFetch 与 MCP
+## 文件、Shell 与 WebFetch
 
 - 文件 Tool 默认限制 workspace；
 - 解析 symlink/junction 和敏感路径；
 - 写入使用原子替换或事务式批量策略；
 - Shell 仅高权限角色可见；`plan` 拒绝、`accept_edits` 或默认 ask 策略审批、`auto` 仍受 ACL；
 - Shell 使用最小环境变量和 cancel/deadline；
-- WebFetch 校验 DNS/IP、重定向、大小和 context；
-- MCP 先适配为 raw Tool，再进入 Registry 和 Executor。
+- WebFetch 校验 DNS/IP、重定向、大小和 context。
 
 ## 配置和密钥
 
@@ -256,4 +254,4 @@ Store 规则：
 1. 与 WPS 需求一致；
 2. 生产 composition root 已接入；
 3. 现场 Web 演示验证；
-4. 需要 Web、模型或 MCP 的项目完成对应现场演示。
+4. 需要 Web 或模型的项目完成对应现场演示。

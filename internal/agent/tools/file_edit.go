@@ -37,8 +37,16 @@ func EditTool(ctx context.Context, p EditParams) (string, error) {
 	}
 
 	newContent := strings.Replace(content, p.OldString, p.NewString, 1)
-	if err := os.WriteFile(fp, []byte(newContent), 0o644); err != nil {
+	// Write to temp file first, then rename for atomic replacement to avoid
+	// corruption on crash.
+	tmp := fp + ".tmp"
+	if err := os.WriteFile(tmp, []byte(newContent), 0o644); err != nil {
+		_ = os.Remove(tmp)
 		return fmt.Sprintf("写入文件失败: %s", err.Error()), nil
+	}
+	if err := os.Rename(tmp, fp); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Sprintf("重命名临时文件失败: %s", err.Error()), nil
 	}
 	return fmt.Sprintf("文件 %s 替换成功（1 处）", fp), nil
 }

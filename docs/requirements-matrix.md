@@ -1,8 +1,50 @@
 # 需求矩阵
 
+## 来源与证据边界
+
+- 文档：`星云训练营-实训作业-基础部分`
+- 分享链接：<https://365.kdocs.cn/l/ce1S1e6qNYJA>
+- 最近读取：2026-07-28
+
+正文明确给出五个基础模块及技术约束，末尾只有 `QA` 标题。正文没有独立评分表、指定 HTTP 路径、目录模板或提交格式。本文不推测缺失内容。
+
 ## 口径
 
 本文将 WPS 正文映射为项目完成态能力、实现位置和验收证据。它描述目标状态，不记录中间实现过程。
+
+## 可确认的交付物
+
+- 一套 Go Agent 基础框架；
+- 前后端分离的动态 Web 演示；
+- SessionStore 及 InMemory 实现；
+- HITL CheckpointStore 及 InMemory 实现；
+- 短期 CheckpointStore 和统一长期记忆 Service/Repository；
+- Tool、ToolRegistry、ToolResult、ReAct、Supervisor；
+- 消息数/Token 数裁剪、TokenCounter、LLM 摘要；
+- LangGraph、LangGraph4j、Eino 对比文档（`framework-comparison.md`）；
+- 五个模块的现场演示。
+
+## 本项目附加安全边界
+
+以下内容不是 WPS 原文逐字要求，但用于保证多用户 Web Agent 不把 Prompt 当授权边界：
+
+```text
+Registry lookup
+  -> JSON/Schema
+  -> Tool ACL
+  -> Permission
+  -> one-shot Approval
+  -> execute/timeout
+  -> ToolResult normalize
+  -> redacted audit
+```
+
+- 外部模型、网页、MCP、文件和 Memory 内容均视为不可信数据。
+- owner 校验进入 Store 查询条件。
+- 审批绑定 run/owner/thread/tool/canonical args/expiry。
+- 所有 Session、密码和 API Key 在 API、日志、模型消息中脱敏。
+
+这些安全增强不能被写成 WPS 的额外评分项。
 
 ## 模块 01：登录用户权限管理
 
@@ -43,7 +85,7 @@
 | M03-04 | 示例 Tool | 天气、计算器、grep 等可核对能力 | 只读与受控写 Tool 现场演示 |
 | M03-05 | ReAct | Eino ChatModelAgent | Tool Result 在下一模型调用前回填 |
 | M03-06 | MaxIterations | 配置范围 10～20 | 连续 ToolCall 在上限后稳定停止 |
-| M03-07 | 6 子 Agent | explorer/planner/implementation/test/reviewer/research 六个专业 Agent | composition 断言数量为 6 |
+| M03-07 | 5 子 Agent | explorer/planner/implementation/reviewer/research 五个专业 Agent | composition 断言数量为 5 |
 | M03-08 | 子 Agent 统一 ReAct | 每个子 Agent 复用同一 Runtime | Tool 调用、取消和错误语义一致 |
 | M03-09 | 权限不扩大 | child tools 是 parent allow set 子集 | 无权父请求经子 Agent 仍拒绝 |
 | M03-10 | 三框架对比 | `framework-comparison.md` | 覆盖编排、Tool、HITL、状态和选型 |

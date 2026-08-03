@@ -5,8 +5,10 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
 
 	"basic_agent/internal/auth"
+	"basic_agent/internal/logger"
 
 	"github.com/gin-gonic/gin"
 )
@@ -33,6 +35,7 @@ func setSessionCookie(c *gin.Context, value string, maxAge int) {
 type AuthHandler struct {
 	sessionStore auth.SessionStore
 	userStore    auth.UserStore
+	createMu     sync.Mutex // 序列化用户创建，防止并发注册生成重复 ID
 }
 
 // NewAuthHandler 创建认证处理器
@@ -46,8 +49,8 @@ type loginRequest struct {
 }
 
 type loginResponse struct {
-	SessionID string          `json:"session_id"`
 	User      *userPublicInfo `json:"user"`
+	SessionID string          `json:"session_id"`
 }
 
 type userPublicInfo struct {
@@ -70,6 +73,10 @@ func (h *AuthHandler) Login(c *gin.Context) {
 
 	user, err := h.userStore.GetByName(c.Request.Context(), req.Username)
 	if err != nil {
+		// 用户不存在时也执行 bcrypt，消除时序侧信道（用户枚举攻击）。
+		// _ = auth.CheckPassword 的耗时与正常校验相当（~100ms），
+		// 使攻击者无法通过响应时间差异判断用户名是否存在。
+		_ = auth.CheckPassword(req.Password, "$2a$10$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "用户名或密码错误"})
 		return
 	}
@@ -86,7 +93,7 @@ func (h *AuthHandler) Login(c *gin.Context) {
 	}
 
 	setSessionCookie(c, sess.ID, 3600)
-	c.JSON(http.StatusOK, loginResponse{SessionID: sess.ID, User: toPublicInfo(user)})
+	c.JSON(http.StatusOK, loginResponse{User: toPublicInfo(user), SessionID: sess.ID})
 }
 
 type registerRequest struct {
@@ -119,7 +126,8 @@ func (h *AuthHandler) Register(c *gin.Context) {
 		return
 	}
 
-	// 生成自增 ID（数值比较避免字符串排序问题）
+	// 生成自增 ID（加锁防止并发注册产生重复 ID）
+	h.createMu.Lock()
 	users := h.userStore.List(c.Request.Context())
 	maxID := 0
 	for _, u := range users {
@@ -134,6 +142,7 @@ func (h *AuthHandler) Register(c *gin.Context) {
 	// 哈希密码
 	hashedPwd, err := auth.HashPassword(req.Password)
 	if err != nil {
+		h.createMu.Unlock()
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "密码处理失败"})
 		return
 	}
@@ -141,9 +150,11 @@ func (h *AuthHandler) Register(c *gin.Context) {
 	// 创建用户，默认 visitor 角色
 	user := &auth.User{ID: newID, Name: req.Username, Password: hashedPwd, Role: "visitor"}
 	if err := h.userStore.Create(c.Request.Context(), user); err != nil {
+		h.createMu.Unlock()
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+	h.createMu.Unlock()
 
 	// 自动登录
 	sess, err := h.sessionStore.Create(c.Request.Context(), user.ID)
@@ -153,7 +164,7 @@ func (h *AuthHandler) Register(c *gin.Context) {
 	}
 
 	setSessionCookie(c, sess.ID, 3600)
-	c.JSON(http.StatusCreated, loginResponse{SessionID: sess.ID, User: toPublicInfo(user)})
+	c.JSON(http.StatusCreated, loginResponse{User: toPublicInfo(user), SessionID: sess.ID})
 }
 
 // Logout 登出
@@ -174,18 +185,16 @@ func (h *AuthHandler) Me(c *gin.Context) {
 		return
 	}
 	authCtx := ac.(*auth.AuthContext)
-	users := h.userStore.List(c.Request.Context())
-	for _, u := range users {
-		if u.ID == authCtx.UserID {
-			c.JSON(http.StatusOK, gin.H{
-				"id":   u.ID,
-				"name": u.Name,
-				"role": u.Role,
-			})
-			return
-		}
+	user, err := h.userStore.GetByID(c.Request.Context(), authCtx.UserID)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "用户不存在"})
+		return
 	}
-	c.JSON(http.StatusNotFound, gin.H{"error": "用户不存在"})
+	c.JSON(http.StatusOK, gin.H{
+		"id":   user.ID,
+		"name": user.Name,
+		"role": user.Role,
+	})
 }
 
 // ListUsers 用户列表 (admin) —— 不返回密码哈希
@@ -236,7 +245,8 @@ func (h *AuthHandler) CreateUser(c *gin.Context) {
 		return
 	}
 
-	// 生成自增 ID
+	// 生成自增 ID（加锁防止并发创建产生重复 ID）
+	h.createMu.Lock()
 	users := h.userStore.List(c.Request.Context())
 	maxID := 0
 	for _, u := range users {
@@ -249,14 +259,22 @@ func (h *AuthHandler) CreateUser(c *gin.Context) {
 	newID := fmt.Sprintf("%d", maxID+1)
 	user := &auth.User{ID: newID, Name: req.Name, Password: hashedPwd, Role: req.Role}
 	if err := h.userStore.Create(c.Request.Context(), user); err != nil {
+		h.createMu.Unlock()
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+	h.createMu.Unlock()
 	c.JSON(http.StatusCreated, toPublicInfo(user))
 }
 
 type updateRoleRequest struct {
 	Role string `json:"role" binding:"required"`
+}
+
+type updateRoleResponse struct {
+	Message       string          `json:"message"`
+	User          *userPublicInfo `json:"user"`
+	IsCurrentUser bool            `json:"is_current_user"`
 }
 
 // UpdateRole 修改角色 (admin)
@@ -276,5 +294,30 @@ func (h *AuthHandler) UpdateRole(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"message": "角色已更新"})
+	// 角色变更后删除该用户的其他会话，强制重新登录。
+	// 否则降级后的用户在旧 Session TTL 窗口内仍以高权限操作。
+	// 修改的是自身角色时保留当前会话：角色在每次请求中从存储重新解析，
+	// 当前会话立即以新角色生效，前端可即时同步 UI，无需重新登录。
+	ac := auth.GetAuthContext(c.Request.Context())
+	isCurrentUser := ac != nil && ac.UserID == userID
+	if isCurrentUser {
+		if err := h.sessionStore.DeleteByUserExcept(c.Request.Context(), userID, ac.SessionID); err != nil {
+			logger.Warnf("failed to delete other sessions for user %s after role change: %v", userID, err)
+		}
+	} else {
+		if err := h.sessionStore.DeleteByUser(c.Request.Context(), userID); err != nil {
+			// 非关键：删除失败不影响角色更新本身，仅记录警告
+			logger.Warnf("failed to delete sessions for user %s after role change: %v", userID, err)
+		}
+	}
+	updatedUser, err := h.userStore.GetByID(c.Request.Context(), userID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "读取更新后的用户失败"})
+		return
+	}
+	c.JSON(http.StatusOK, updateRoleResponse{
+		Message:       "角色已更新",
+		User:          toPublicInfo(updatedUser),
+		IsCurrentUser: isCurrentUser,
+	})
 }

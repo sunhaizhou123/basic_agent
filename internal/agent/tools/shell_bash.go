@@ -75,7 +75,14 @@ func BashTool(ctx context.Context, p BashParams) (string, error) {
 		if result.Len() == 0 {
 			return fmt.Sprintf("命令执行失败: %v", err), nil
 		}
-		return result.String() + fmt.Sprintf("\n[exit code: %v]", err), nil
+		exitCode := 1
+		if ee, ok := err.(*exec.ExitError); ok {
+			exitCode = ee.ExitCode()
+			if exitCode < 0 {
+				exitCode = 1
+			}
+		}
+		return result.String() + fmt.Sprintf("\n[exit code: %d]", exitCode), nil
 	}
 
 	if result.Len() == 0 {

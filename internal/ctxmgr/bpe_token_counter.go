@@ -41,7 +41,7 @@ func NewBpeTokenCounter(tokenizerPath string) *BpeTokenCounter {
 	}
 
 	counter.tokenizer = tok
-	logger.Infof("token 计数将使用精确分词模式 (%s)", tokenizerPath)
+	logger.Debugf("token 计数将使用精确分词模式 (%s)", tokenizerPath)
 	return counter
 }
 
@@ -51,6 +51,9 @@ func (c *BpeTokenCounter) IsBpeLoaded() bool {
 }
 
 // CountText counts arbitrary text without message framing overhead.
+// When BPE tokenizer returns 0 for non-empty text (e.g. custom/mismatched vocabulary),
+// falls back to EstimatingTokenCounter for a reasonable approximation rather than
+// treating non-empty text as zero tokens.
 func (c *BpeTokenCounter) CountText(text string) (int, error) {
 	if c.tokenizer == nil {
 		return c.fallback.CountText(text)

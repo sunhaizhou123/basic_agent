@@ -7,12 +7,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sync"
+	"regexp"
+	"runtime"
+	"strings"
 	"time"
+	"unicode"
 
 	"basic_agent/internal/auth"
 	"basic_agent/internal/hitl"
 	"basic_agent/internal/logger"
+	"basic_agent/internal/securityguard"
 
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/compose"
@@ -68,14 +72,16 @@ const (
 	PermissionDeny  PermissionDecision = "deny"
 )
 
-// ApprovalMode overrides the default permission decision logic for an entire
-// Agent execution. An empty mode means "use the default evaluator logic".
+// ApprovalMode controls the permission evaluation strategy for an Agent
+// execution. After unifying to a single approval policy, the only meaningful
+// value is accept_edits: read-only operations are allowed automatically,
+// all modifications require human approval.
 type ApprovalMode string
 
 const (
+	ApprovalModeAuto        ApprovalMode = "auto"
 	ApprovalModePlan        ApprovalMode = "plan"
 	ApprovalModeAcceptEdits ApprovalMode = "accept_edits"
-	ApprovalModeAuto        ApprovalMode = "auto"
 )
 
 type approvalModeKey struct{}
@@ -89,8 +95,7 @@ func WithApprovalMode(ctx context.Context, mode ApprovalMode) context.Context {
 	return context.WithValue(ctx, approvalModeKey{}, mode)
 }
 
-// GetApprovalMode returns the mode stored in ctx, or an empty string when no
-// mode override is set.
+// GetApprovalMode returns the effective ApprovalMode for the current execution.
 func GetApprovalMode(ctx context.Context) ApprovalMode {
 	mode, _ := ctx.Value(approvalModeKey{}).(ApprovalMode)
 	return mode
@@ -120,51 +125,33 @@ func (DefaultPermissionEvaluator) Evaluate(ctx context.Context, request Permissi
 		return PermissionEvaluation{Decision: PermissionDeny, Reason: err.Error()}, nil
 	}
 
-	mode := GetApprovalMode(ctx)
-	switch mode {
-	case ApprovalModePlan:
-		if meta.ReadOnly {
-			return PermissionEvaluation{Decision: PermissionAllow, Reason: "plan mode: read-only operation"}, nil
-		}
-		return PermissionEvaluation{Decision: PermissionDeny,
-			Reason: "当前处于计划(plan)模式，不允许执行修改操作。如需修改代码或执行命令，请切换到 accept_edits 或 auto 模式。"}, nil
-
-	case ApprovalModeAcceptEdits:
-		if meta.ReadOnly {
-			return PermissionEvaluation{Decision: PermissionAllow, Reason: "read-only operation"}, nil
-		}
-		return PermissionEvaluation{Decision: PermissionAsk, Reason: "accept_edits: modification requires approval"}, nil
-
-	case ApprovalModeAuto:
-		return PermissionEvaluation{Decision: PermissionAllow, Reason: "auto mode: all operations allowed"}, nil
-	}
-
+	// Unified accept_edits policy: read-only and explicitly safe-write
+	// operations are allowed automatically; every other modification
+	// requires human approval, regardless of role, tool type, or the
+	// active ApprovalMode.
 	if meta.ReadOnly {
 		return PermissionEvaluation{Decision: PermissionAllow, Reason: "read-only operation"}, nil
 	}
 	if meta.SafeWrite {
-		return PermissionEvaluation{Decision: PermissionAllow, Reason: "explicit low-risk user-scoped write policy"}, nil
+		return PermissionEvaluation{Decision: PermissionAllow, Reason: "safe write operation"}, nil
 	}
-	if meta.HITLRequired {
-		return PermissionEvaluation{Decision: PermissionAsk, Reason: "approval is mandatory"}, nil
-	}
-	if meta.HITLAdminSkip && request.Identity != nil && request.Identity.Role == auth.RoleAdmin {
-		return PermissionEvaluation{Decision: PermissionAllow, Reason: "policy explicitly allows admin execution"}, nil
-	}
-	if meta.Destructive || meta.HITLAdminSkip {
-		return PermissionEvaluation{Decision: PermissionAsk, Reason: "write operation requires approval"}, nil
-	}
-	return PermissionEvaluation{Decision: PermissionDeny, Reason: "no matching operation policy"}, nil
+	return PermissionEvaluation{Decision: PermissionAsk, Reason: "modification requires approval"}, nil
 }
 
 type ToolACL interface {
 	Authorize(context.Context, string) error
 }
 
-type RBACToolACL struct{}
+type RBACToolACL struct {
+	MetaProvider  auth.ToolMetaProvider
+	OverrideStore auth.ToolPermissionStore
+}
 
-func (RBACToolACL) Authorize(ctx context.Context, toolName string) error {
-	return auth.ACLInterceptor(ctx, toolName)
+func (a RBACToolACL) Authorize(ctx context.Context, toolName string) error {
+	if a.OverrideStore != nil {
+		return auth.ACLInterceptorWithOverrides(ctx, toolName, a.MetaProvider, a.OverrideStore)
+	}
+	return auth.ACLInterceptor(ctx, toolName, a.MetaProvider)
 }
 
 type AuditRecord struct {
@@ -187,23 +174,6 @@ type NoopAuditSink struct{}
 
 func (NoopAuditSink) Record(context.Context, AuditRecord) {}
 
-type InMemoryAuditSink struct {
-	mu      sync.Mutex
-	records []AuditRecord
-}
-
-func (s *InMemoryAuditSink) Record(_ context.Context, record AuditRecord) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.records = append(s.records, record)
-}
-
-func (s *InMemoryAuditSink) Records() []AuditRecord {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return append([]AuditRecord(nil), s.records...)
-}
-
 type ToolExecutorOption func(*ToolExecutor)
 
 func WithPermissionEvaluator(evaluator PermissionEvaluator) ToolExecutorOption {
@@ -214,45 +184,41 @@ func WithPermissionEvaluator(evaluator PermissionEvaluator) ToolExecutorOption {
 	}
 }
 
-func WithToolACL(acl ToolACL) ToolExecutorOption {
+// PathValidator validates that a file path is accessible within the configured
+// sandbox. It is called during preflight (before approval) so that operations
+// guaranteed to fail are rejected early, without consuming human approval.
+type PathValidator func(ctx context.Context, path string) error
+
+// WithPathValidator injects a path sandbox validator into the executor.
+// When set, validateToolPaths is called for every tool whose arguments
+// contain file paths, before ACL and approval checks.
+func WithPathValidator(v PathValidator) ToolExecutorOption {
 	return func(executor *ToolExecutor) {
-		if acl != nil {
-			executor.acl = acl
+		if v != nil {
+			executor.pathValidator = v
 		}
 	}
 }
 
-func WithAuditSink(sink AuditSink) ToolExecutorOption {
+// WithPermissionOverrides injects an admin-configurable override store into
+// the ACL. When present, overrides take precedence over the meta-driven and
+// static permission maps.
+func WithPermissionOverrides(store auth.ToolPermissionStore) ToolExecutorOption {
 	return func(executor *ToolExecutor) {
-		if sink != nil {
-			executor.audit = sink
-		}
-	}
-}
-
-func WithDefaultToolTimeout(timeout time.Duration) ToolExecutorOption {
-	return func(executor *ToolExecutor) {
-		if timeout > 0 {
-			executor.defaultTimeout = timeout
-		}
-	}
-}
-
-func WithMaxDelegationConcurrency(maximum int) ToolExecutorOption {
-	return func(executor *ToolExecutor) {
-		if maximum > 0 {
-			executor.delegationSlots = make(chan struct{}, maximum)
+		if store != nil {
+			executor.acl = RBACToolACL{MetaProvider: executor.registry, OverrideStore: store}
 		}
 	}
 }
 
 // ToolExecutor owns the only user-facing execution pipeline:
-// lookup -> schema -> ACL -> permission -> approval -> timeout/execute ->
-// normalization -> audit.
+// lookup -> schema -> path sandbox -> ACL -> permission -> approval ->
+// timeout/execute -> normalization -> audit.
 type ToolExecutor struct {
 	registry        *ToolRegistry
 	acl             ToolACL
 	permissions     PermissionEvaluator
+	pathValidator   PathValidator
 	audit           AuditSink
 	defaultTimeout  time.Duration
 	delegationSlots chan struct{}
@@ -261,7 +227,7 @@ type ToolExecutor struct {
 func NewToolExecutor(registry *ToolRegistry, options ...ToolExecutorOption) *ToolExecutor {
 	executor := &ToolExecutor{
 		registry:        registry,
-		acl:             RBACToolACL{},
+		acl:             RBACToolACL{MetaProvider: registry},
 		permissions:     DefaultPermissionEvaluator{},
 		audit:           NoopAuditSink{},
 		defaultTimeout:  defaultToolTimeout,
@@ -318,6 +284,13 @@ func (e *ToolExecutor) Execute(ctx context.Context, call ToolExecutionCall, opti
 	if err != nil {
 		result.Error = &ToolError{Code: "invalid_arguments", Message: err.Error()}
 		e.record(ctx, call, &result, started, call.Arguments)
+		return result, nil
+	}
+
+	result.Metadata.Phase = "path"
+	if err := e.validateToolPaths(ctx, call.Name, canonicalArgs); err != nil {
+		result.Error = &ToolError{Code: "path_denied", Message: err.Error()}
+		e.record(ctx, call, &result, started, canonicalArgs)
 		return result, nil
 	}
 
@@ -451,6 +424,9 @@ func (e *ToolExecutor) Execute(ctx context.Context, call ToolExecutionCall, opti
 
 	select {
 	case <-execCtx.Done():
+		// Drain the result channel so the executing goroutine doesn't block forever.
+		// The buffered channel (cap=1) ensures the send always completes.
+		go func() { <-done }()
 		if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
 			result.Error = &ToolError{Code: "tool_timeout", Message: "tool execution timed out"}
 		} else {
@@ -551,4 +527,175 @@ func (t *executingTool) InvokableRun(ctx context.Context, arguments string, opti
 		return "", err
 	}
 	return result.ModelContent()
+}
+
+// ─── Path sandbox preflight validation ───────────────────────────────
+
+// pathArgSpec describes how to extract file paths from a tool's JSON arguments.
+// argName is the top-level JSON key. If nestedPath is set, argName refers to
+// an array of objects and nestedPath is the key within each element.
+type pathArgSpec struct {
+	argName    string
+	nestedPath string // empty for simple fields; set for arrays of objects
+}
+
+// filePathSpecs maps tool names to their path argument specifications.
+// This is Executor-internal knowledge; it does not belong in ToolMeta or
+// ToolMetaBrief because it is not relevant to ACL decisions.
+var filePathSpecs = map[string]pathArgSpec{
+	"write":         {argName: "file_path"},
+	"batch_write":   {argName: "files", nestedPath: "file_path"},
+	"edit":          {argName: "file_path"},
+	"notebook_edit": {argName: "file_path"},
+	"read":          {argName: "file_path"},
+	"glob":          {argName: "path"},
+	"grep":          {argName: "path"},
+	"code_search":   {argName: "path"},
+}
+
+// validateToolPaths extracts file paths from a tool's canonical arguments and
+// validates each against the configured PathValidator. Returns nil if no
+// validator is configured or all paths are within the sandbox.
+func (e *ToolExecutor) validateToolPaths(ctx context.Context, toolName, canonicalArgs string) error {
+	if e.pathValidator == nil {
+		return nil
+	}
+
+	var paths []string
+	var err error
+	if toolName == "bash" {
+		paths, err = extractBashPaths(canonicalArgs)
+		paths = uniqueShellPaths(append(paths, extractPromptTargetPaths(securityguard.OriginalPrompt(ctx))...))
+	} else if spec, ok := filePathSpecs[toolName]; ok {
+		paths, err = extractFilePaths(spec, canonicalArgs)
+	} else {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("无法校验工具路径: %w", err)
+	}
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		if err := e.pathValidator(ctx, p); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// extractFilePaths pulls file path strings from canonicalArgs JSON according
+// to the given spec.
+func extractFilePaths(spec pathArgSpec, canonicalArgs string) ([]string, error) {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(canonicalArgs), &raw); err != nil {
+		return nil, err
+	}
+
+	msg, ok := raw[spec.argName]
+	if !ok {
+		return nil, nil // argument not present
+	}
+
+	if spec.nestedPath == "" {
+		// Simple: argName is a string
+		var path string
+		if err := json.Unmarshal(msg, &path); err != nil {
+			return nil, nil // not a string, skip
+		}
+		return []string{path}, nil
+	}
+
+	// Nested: argName is an array of objects, extract nestedPath from each
+	var items []map[string]json.RawMessage
+	if err := json.Unmarshal(msg, &items); err != nil {
+		return nil, nil // not an array, skip
+	}
+	var paths []string
+	for _, item := range items {
+		if innerMsg, ok := item[spec.nestedPath]; ok {
+			var p string
+			if err := json.Unmarshal(innerMsg, &p); err == nil && p != "" {
+				paths = append(paths, p)
+			}
+		}
+	}
+	return paths, nil
+}
+
+var driveRootPromptPattern = regexp.MustCompile(`(?i)([a-z])\s*盘(?:的)?根目录`)
+
+func extractPromptTargetPaths(prompt string) []string {
+	paths := extractAbsoluteShellPaths(prompt)
+	for _, match := range driveRootPromptPattern.FindAllStringSubmatch(prompt, -1) {
+		if len(match) < 2 || match[1] == "" {
+			continue
+		}
+		paths = append(paths, strings.ToUpper(match[1])+`:\`)
+	}
+	return uniqueShellPaths(paths)
+}
+
+func extractBashPaths(canonicalArgs string) ([]string, error) {
+	var args struct {
+		Command string `json:"command"`
+		WorkDir string `json:"work_dir"`
+	}
+	if err := json.Unmarshal([]byte(canonicalArgs), &args); err != nil {
+		return nil, err
+	}
+
+	paths := make([]string, 0, 4)
+	if strings.TrimSpace(args.WorkDir) != "" {
+		paths = append(paths, args.WorkDir)
+	}
+	paths = append(paths, extractAbsoluteShellPaths(args.Command)...)
+	return uniqueShellPaths(paths), nil
+}
+
+func extractAbsoluteShellPaths(command string) []string {
+	fields := strings.FieldsFunc(command, func(r rune) bool {
+		if unicode.IsSpace(r) {
+			return true
+		}
+		return strings.ContainsRune("\"'`&|;<>()=,", r)
+	})
+	paths := make([]string, 0, len(fields))
+	for _, field := range fields {
+		candidate := strings.TrimSpace(strings.TrimPrefix(field, "@"))
+		if isAbsoluteShellPath(candidate) {
+			paths = append(paths, candidate)
+		}
+	}
+	return paths
+}
+
+func isAbsoluteShellPath(candidate string) bool {
+	if len(candidate) >= 3 &&
+		((candidate[0] >= 'A' && candidate[0] <= 'Z') || (candidate[0] >= 'a' && candidate[0] <= 'z')) &&
+		candidate[1] == ':' && (candidate[2] == '\\' || candidate[2] == '/') {
+		return true
+	}
+	if strings.HasPrefix(candidate, `\\`) {
+		return true
+	}
+	return runtime.GOOS != "windows" && strings.HasPrefix(candidate, "/")
+}
+
+func uniqueShellPaths(paths []string) []string {
+	seen := make(map[string]struct{}, len(paths))
+	result := make([]string, 0, len(paths))
+	for _, path := range paths {
+		key := path
+		if runtime.GOOS == "windows" {
+			key = strings.ToLower(key)
+		}
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		result = append(result, path)
+	}
+	return result
 }

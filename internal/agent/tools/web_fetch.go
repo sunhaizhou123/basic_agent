@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/net/html"
 )
 
 const (
@@ -347,66 +349,142 @@ func isHTML(s string) bool {
 		strings.Contains(strings.ToLower(s[:min(500, len(s))]), "<!doctype")
 }
 
-// htmlToText 简单的 HTML 转文本
-func htmlToText(html string) string {
-	// 移除 script 和 style
-	s := stripTag(html, "script")
-	s = stripTag(s, "style")
-	// 移除所有 HTML 标签
-	var result strings.Builder
-	inTag := false
-	for _, r := range s {
-		if r == '<' {
-			inTag = true
-			continue
+// htmlToText 使用 HTML 解析器将 HTML 转换为可读文本
+func htmlToText(raw string) string {
+	doc, err := html.Parse(strings.NewReader(raw))
+	if err != nil {
+		// 解析失败时返回原始文本
+		return raw
+	}
+
+	var b strings.Builder
+	var walk func(*html.Node)
+	walk = func(n *html.Node) {
+		if n.Type == html.TextNode {
+			text := strings.TrimSpace(n.Data)
+			if text != "" {
+				if b.Len() > 0 && !endsWithNewline(&b) {
+					b.WriteByte(' ')
+				}
+				b.WriteString(text)
+			}
+			return
 		}
-		if r == '>' {
-			inTag = false
-			result.WriteString(" ")
-			continue
+
+		if n.Type != html.ElementNode {
+			for c := n.FirstChild; c != nil; c = c.NextSibling {
+				walk(c)
+			}
+			return
 		}
-		if !inTag {
-			result.WriteRune(r)
+
+		tag := n.Data
+
+		// 跳过这些元素及其子树
+		switch tag {
+		case "script", "style", "head", "noscript":
+			return
+		}
+
+		// 块级元素前换行
+		if isBlockElement(tag) {
+			b.WriteByte('\n')
+		}
+
+		// 处理 <a> 标签：输出 [text](href)
+		if tag == "a" {
+			href := getAttr(n, "href")
+			var inner strings.Builder
+			for c := n.FirstChild; c != nil; c = c.NextSibling {
+				collectText(c, &inner)
+			}
+			text := strings.TrimSpace(inner.String())
+			if text != "" && href != "" {
+				b.WriteString(fmt.Sprintf("[%s](%s)", text, href))
+			} else if text != "" {
+				b.WriteString(text)
+			}
+			return
+		}
+
+		// 处理 <img> 标签：输出 [alt]
+		if tag == "img" {
+			alt := getAttr(n, "alt")
+			if alt != "" {
+				b.WriteString(fmt.Sprintf("[%s]", alt))
+			}
+			return
+		}
+
+		// <br> 输出换行
+		if tag == "br" {
+			b.WriteByte('\n')
+			return
+		}
+
+		// <hr> 输出分隔线
+		if tag == "hr" {
+			b.WriteString("\n---\n")
+			return
+		}
+
+		// 递归处理子节点
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+
+		// 块级元素后换行
+		if isBlockElement(tag) {
+			b.WriteByte('\n')
 		}
 	}
-	// 清理多余空白
-	text := result.String()
-	for strings.Contains(text, "  ") {
-		text = strings.ReplaceAll(text, "  ", " ")
-	}
+
+	walk(doc)
+
+	text := b.String()
+
+	// 折叠连续空行
 	for strings.Contains(text, "\n\n\n") {
 		text = strings.ReplaceAll(text, "\n\n\n", "\n\n")
 	}
 	return strings.TrimSpace(text)
 }
 
-func stripTag(s, tag string) string {
-	lower := strings.ToLower(s)
-	tagOpen := "<" + tag
-	tagClose := "</" + tag + ">"
-	var result strings.Builder
-	i := 0
-	for i < len(lower) {
-		if strings.HasPrefix(lower[i:], tagOpen) {
-			end := strings.Index(lower[i:], tagClose)
-			if end >= 0 {
-				i += end + len(tagClose)
-				continue
-			}
-			break
-		}
-		result.WriteByte(s[i])
-		i++
+// isBlockElement 判断 HTML 标签是否为块级元素
+func isBlockElement(tag string) bool {
+	switch tag {
+	case "p", "div", "section", "article", "header", "footer", "nav", "main",
+		"h1", "h2", "h3", "h4", "h5", "h6",
+		"li", "ul", "ol", "table", "tr", "td", "th",
+		"blockquote", "pre", "figure", "figcaption",
+		"dl", "dt", "dd", "form", "fieldset":
+		return true
 	}
-	if i < len(s) {
-		result.WriteString(s[i:])
-	}
-	return result.String()
+	return false
 }
 
-func min(a, b int) int {
-	if a < b {
-		return a
+// getAttr 获取节点的指定属性值
+func getAttr(n *html.Node, key string) string {
+	for _, attr := range n.Attr {
+		if attr.Key == key {
+			return attr.Val
+		}
 	}
-	return b
+	return ""
+}
+
+// collectText 递归收集节点内所有文本
+func collectText(n *html.Node, b *strings.Builder) {
+	if n.Type == html.TextNode {
+		b.WriteString(n.Data)
+	}
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		collectText(c, b)
+	}
+}
+
+// endsWithNewline 检查 Builder 是否以换行结尾
+func endsWithNewline(b *strings.Builder) bool {
+	s := b.String()
+	return len(s) == 0 || s[len(s)-1] == '\n'
 }

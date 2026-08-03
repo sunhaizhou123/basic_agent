@@ -29,6 +29,7 @@ type PendingApprovalRequest struct {
 
 var pendingApprovals sync.Map // key: runID + NUL + toolCallID, value: PendingApprovalRequest
 
+
 type runIDKey struct{}
 type approvalCapabilityKey struct{}
 type approvalRejectionKey struct{}
@@ -60,26 +61,25 @@ func SetPendingApproval(runID string, request PendingApprovalRequest) error {
 // TakePendingApproval is a compatibility fallback that removes the first
 // request for a run. Prefer TakePendingApprovalForToolCall.
 func TakePendingApproval(runID string) (PendingApprovalRequest, bool) {
+	prefix := runID + "\x00"
 	var matchedKey string
 	var matched PendingApprovalRequest
-	prefix := runID + "\x00"
 	pendingApprovals.Range(func(key, value any) bool {
 		keyString, ok := key.(string)
 		if !ok || !strings.HasPrefix(keyString, prefix) {
 			return true
 		}
-		request, ok := value.(PendingApprovalRequest)
-		if !ok {
-			return true
-		}
 		matchedKey = keyString
-		matched = request
+		matched, ok = value.(PendingApprovalRequest)
 		return false
 	})
 	if matchedKey == "" {
 		return PendingApprovalRequest{}, false
 	}
-	pendingApprovals.Delete(matchedKey)
+	// Atomic delete: only one caller wins
+	if _, loaded := pendingApprovals.LoadAndDelete(matchedKey); !loaded {
+		return PendingApprovalRequest{}, false
+	}
 	return matched, true
 }
 
@@ -90,6 +90,23 @@ func TakePendingApprovalForToolCall(runID, toolCallID string) (PendingApprovalRe
 	}
 	request, ok := value.(PendingApprovalRequest)
 	return request, ok
+}
+
+// CleanupPendingApprovalsForRun removes all pending approval entries for a
+// specific run. Called after a resume completes to prevent orphaned entries
+// from accumulating in the global map.
+func CleanupPendingApprovalsForRun(runID string) {
+	if runID == "" {
+		return
+	}
+	prefix := runID + "\x00"
+	pendingApprovals.Range(func(key, value any) bool {
+		keyString, ok := key.(string)
+		if ok && strings.HasPrefix(keyString, prefix) {
+			pendingApprovals.Delete(key)
+		}
+		return true
+	})
 }
 
 func pendingApprovalKey(runID, toolCallID string) string {
@@ -225,23 +242,27 @@ func consumeApprovalCapabilityAt(ctx context.Context, use ApprovalUse, now time.
 			); err == nil {
 				return ErrApprovalSuggested
 			}
-			return ErrNoApprovalCapability
-		}
-		if err := matchApprovalUse(
+			// Used suggestion doesn't match this tool call — fall through to
+			// check rejection/capability layers instead of returning a
+			// terminal ErrNoApprovalCapability that blocks a new interrupt.
+		} else if err := matchApprovalUse(
 			use,
 			canonical,
 			suggested.runID,
 			suggested.ownerID,
 			suggested.toolName,
 			suggested.canonicalArgs,
-		); err != nil {
-			return err
+		); err == nil {
+			// Suggestion matches this tool call
+			if !suggested.expiresAt.After(now) {
+				return ErrApprovalExpired
+			}
+			if !suggested.used.CompareAndSwap(false, true) {
+				return ErrApprovalConsumed
+			}
+			return ErrApprovalSuggested
 		}
-		if !suggested.expiresAt.After(now) {
-			return ErrApprovalExpired
-		}
-		suggested.used.CompareAndSwap(false, true)
-		return ErrApprovalSuggested
+		// Suggestion doesn't match — fall through to rejection/capability
 	}
 
 	if rejected, ok := ctx.Value(approvalRejectionKey{}).(*rejectionOutcome); ok && rejected != nil {
@@ -256,23 +277,25 @@ func consumeApprovalCapabilityAt(ctx context.Context, use ApprovalUse, now time.
 			); err == nil {
 				return ErrApprovalRejected
 			}
-			return ErrNoApprovalCapability
-		}
-		if err := matchApprovalUse(
+			// Used rejection doesn't match — fall through to capability layer
+		} else if err := matchApprovalUse(
 			use,
 			canonical,
 			rejected.runID,
 			rejected.ownerID,
 			rejected.toolName,
 			rejected.canonicalArgs,
-		); err != nil {
-			return err
+		); err == nil {
+			// Rejection matches this tool call
+			if !rejected.expiresAt.After(now) {
+				return ErrApprovalExpired
+			}
+			if !rejected.used.CompareAndSwap(false, true) {
+				return ErrApprovalConsumed
+			}
+			return ErrApprovalRejected
 		}
-		if !rejected.expiresAt.After(now) {
-			return ErrApprovalExpired
-		}
-		rejected.used.CompareAndSwap(false, true)
-		return ErrApprovalRejected
+		// Rejection doesn't match — fall through to capability
 	}
 
 	capability, ok := ctx.Value(approvalCapabilityKey{}).(*ApprovalCapability)
@@ -303,18 +326,16 @@ func consumeApprovalCapabilityAt(ctx context.Context, use ApprovalUse, now time.
 		capability.toolName,
 		capability.canonicalArgs,
 	); err != nil {
-		return err
+		// The existing approval doesn't match this tool call. Return
+		// ErrNoApprovalCapability (non-terminal) so the executor can
+		// create a fresh interrupt for this tool instead of permanently
+		// blocking it with a terminal ErrApprovalMismatch.
+		return ErrNoApprovalCapability
 	}
 	if !capability.expiresAt.After(now) {
-		if !capability.used.CompareAndSwap(false, true) {
-			return ErrApprovalConsumed
-		}
-		if capability.consume == nil {
-			return fmt.Errorf("%w: capability has no persistent consumer", ErrApprovalMismatch)
-		}
-		if err := capability.consume(ctx, capability.token, now); err != nil {
-			return err
-		}
+		// Mark in-memory as used to prevent double-check, but do NOT persist
+		// as "consumed" — the tool was never executed, only the approval expired.
+		capability.used.Store(true)
 		return ErrApprovalExpired
 	}
 	if !capability.used.CompareAndSwap(false, true) {

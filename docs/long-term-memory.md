@@ -103,11 +103,7 @@
 - `memory_audit_events`：整合操作、新旧版本、来源候选、原因、模型和幂等键；
 - `schema_migrations`：版本化迁移记录。
 
-迁移 1 为 `long_term_memory_subsystem`；迁移 2 为 `unify_legacy_memory`，负责旧数据转换和旧表删除。服务启动会自动执行，也可在停服并备份数据库后手动运行：
-
-```powershell
-go run ./cmd/dbmigrate -db ./data/agent.db
-```
+迁移 1 为 `long_term_memory_subsystem`；迁移 2 为 `unify_legacy_memory`，负责旧数据转换和旧表删除。服务启动会自动执行迁移。
 
 ## 核心接口
 

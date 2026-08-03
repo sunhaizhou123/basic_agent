@@ -11,7 +11,9 @@ import (
 	"strings"
 
 	"basic_agent/internal/auth"
-	"basic_agent/internal/memory"
+	domain "basic_agent/internal/memory/domain"
+	"basic_agent/internal/memory/processing"
+	memservice "basic_agent/internal/memory/service"
 
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
@@ -20,10 +22,10 @@ import (
 
 type MemoryHandler struct {
 	chatModel model.BaseChatModel
-	service   *memory.Service
+	service   *memservice.Service
 }
 
-func NewMemoryHandler(service *memory.Service, chatModel model.BaseChatModel) *MemoryHandler {
+func NewMemoryHandler(service *memservice.Service, chatModel model.BaseChatModel) *MemoryHandler {
 	return &MemoryHandler{service: service, chatModel: chatModel}
 }
 
@@ -92,11 +94,11 @@ func (h *MemoryHandler) ParsePreferences(c *gin.Context) {
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
-	saved := make([]memory.Memory, 0, len(keys))
+	saved := make([]domain.Memory, 0, len(keys))
 	for _, key := range keys {
 		item, err := h.service.UpsertExplicit(
 			c.Request.Context(), ownerScope(ac), "preference:"+key,
-			memory.TypeUserPreference, parsed[key],
+			domain.TypeUserPreference, parsed[key],
 		)
 		if errorsIsSensitiveMemory(err) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "sensitive information cannot be stored"})
@@ -145,7 +147,7 @@ dietary_preference、communication_style、preferred_output_format、preferred_e
 func explicitMemoryKey(
 	category string,
 	key string,
-) (string, memory.MemoryType, error) {
+) (string, domain.MemoryType, error) {
 	category = strings.ToLower(strings.TrimSpace(category))
 	key = strings.TrimSpace(key)
 	if key == "" {
@@ -153,13 +155,13 @@ func explicitMemoryKey(
 	}
 	switch category {
 	case "preference":
-		return "preference:" + key, memory.TypeUserPreference, nil
+		return "preference:" + key, domain.TypeUserPreference, nil
 	case "habit":
-		return "habit:" + key, memory.TypeUserPreference, nil
+		return "habit:" + key, domain.TypeUserPreference, nil
 	case "fact":
-		return "fact:" + key, memory.TypeVerifiedFact, nil
+		return "fact:" + key, domain.TypeVerifiedFact, nil
 	case "history":
-		return "history:" + key, memory.TypeVerifiedFact, nil
+		return "history:" + key, domain.TypeVerifiedFact, nil
 	default:
 		return "", "", fmt.Errorf(
 			"unsupported category %q; use preference, fact, habit or history", category,
@@ -168,7 +170,7 @@ func explicitMemoryKey(
 }
 
 func errorsIsSensitiveMemory(err error) bool {
-	return errors.Is(err, memory.ErrSensitiveMemory)
+	return errors.Is(err, processing.ErrSensitiveMemory)
 }
 
 func extractJSON(text string) string {

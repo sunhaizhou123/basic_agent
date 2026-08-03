@@ -6,7 +6,7 @@ import (
 	"sort"
 	"strings"
 
-	"basic_agent/internal/memory"
+	domain "basic_agent/internal/memory/domain"
 )
 
 type SaveMemoryParams struct {
@@ -20,8 +20,8 @@ type RecallMemoryParams struct {
 	Query    string `json:"query,omitempty" jsonschema:"description=按记忆键或内容进行关键词搜索"`
 }
 
-func SaveMemoryTool(ctx context.Context, params SaveMemoryParams) (string, error) {
-	if managedMemoryService == nil {
+func (d *ToolDeps) SaveMemoryTool(ctx context.Context, params SaveMemoryParams) (string, error) {
+	if d.MemoryService == nil {
 		return "", fmt.Errorf("长期记忆服务未初始化")
 	}
 	category := strings.TrimSpace(params.Category)
@@ -36,7 +36,7 @@ func SaveMemoryTool(ctx context.Context, params SaveMemoryParams) (string, error
 	if userID == "" {
 		return "", fmt.Errorf("无法获取用户身份")
 	}
-	item, err := managedMemoryService.UpsertExplicit(
+	item, err := d.MemoryService.UpsertExplicit(
 		ctx, managedMemoryScope(ctx, userID), key, memoryType, params.Value,
 	)
 	if err != nil {
@@ -47,15 +47,15 @@ func SaveMemoryTool(ctx context.Context, params SaveMemoryParams) (string, error
 	), nil
 }
 
-func RecallMemoryTool(ctx context.Context, params RecallMemoryParams) (string, error) {
-	if managedMemoryService == nil {
+func (d *ToolDeps) RecallMemoryTool(ctx context.Context, params RecallMemoryParams) (string, error) {
+	if d.MemoryService == nil {
 		return "", fmt.Errorf("长期记忆服务未初始化")
 	}
 	userID := getUserIDFromCtx(ctx)
 	if userID == "" {
 		return "", fmt.Errorf("无法获取用户身份")
 	}
-	items, err := listManagedMemories(ctx, userID)
+	items, err := d.listManagedMemories(ctx, userID)
 	if err != nil {
 		return "", fmt.Errorf("检索记忆失败: %w", err)
 	}
@@ -63,7 +63,7 @@ func RecallMemoryTool(ctx context.Context, params RecallMemoryParams) (string, e
 }
 
 func filterAndFormatManagedMemories(
-	items []memory.Memory,
+	items []domain.Memory,
 	category string,
 	query string,
 ) string {
